@@ -45,6 +45,44 @@ Two extra measurements:
 - **Persistent faults.** `Experiment.run_persistent(cls, bit)` keeps one flip in place while
   every question is answered, since a memory fault lasts until the model is reloaded.
 
+The NVFP4 tensor scale has one value per layer, so its constant bits are checked across all
+layers of the model (one pattern per model).
+
+## Variants
+
+Set in `Config`; each variant writes to its own folder (`<format>_<dtype>_<variant>`). Variant
+trials use the same seeds as the main run, so they hit the same layer, field and question.
+
+| setting | meaning |
+|---|---|
+| `fault="double"` | bit `b` and bit `b-1` of the same stored word flip together (SECDED detects, cannot correct) |
+| `protection="constant"` | the decoder forces bits that are constant in the tensor back to their value |
+| `protection="constant+tmr"` | as above, and the NVFP4 tensor scale is kept in three copies (majority vote) |
+| `protection="clamp"` | every recomputed weight is clamped to the fault-free range of its layer, NaN -> 0 |
+| `bits={"scale": [14]}` | run only these bit positions of a class |
+
+For single-bit faults, constant-bit protection is exact, so the analysis also computes it from
+the main trials (`fit_constant_bits_protected`, `fit_constant_bits_tmr_protected`). A run with
+protection on is needed only for double faults. `scalebit.overhead.benchmark()` times the
+read-side cost of each protection on one large layer.
+
+## Main experiment: work packages
+
+`scalebit/packages.py` splits the main experiment into three independent packages, one model
+each. Open `notebooks/run_package.ipynb` in Colab (L4), set `PERSON`, *Run all*. Results go to
+the person's own Drive; a complete run gets a `DONE` file and is skipped on the next *Run all*.
+At the end the notebook writes a zip to `LLM-ScaleBit-Results/_export/`. The lead puts all zips
+in `LLM-ScaleBit-Results/_incoming/` and runs `notebooks/analyze.ipynb`.
+
+| package | model | runs | L4 hours [estimate] |
+|---|---|---|---|
+| `zulal` | Qwen2.5-3B-Instruct | MMLU + GSM8K (5 formats), BF16 sub-study, clamp and 2-bit runs, cost benchmark | ~7 |
+| `mehmet` | Qwen2.5-7B-Instruct | MMLU + GSM8K (5 formats) | ~7 |
+| `mustafa` | Llama-3.1-8B-Instruct | MMLU + GSM8K (5 formats) | ~7 |
+
+Trials per bit position: MMLU 300 (element 1000, tensor scale 30); GSM8K 100 (element 300,
+tensor scale 10). Persistent faults: 20 on the critical bit of each format, MMLU.
+
 The stored arrays live on the CPU and the dequantized weights live on the GPU. A flip
 recomputes only the weights that depend on the flipped bit: one element, one block or group,
 or, for the NVFP4 tensor scale, the whole layer.
@@ -61,7 +99,8 @@ or, for the NVFP4 tensor scale, the whole layer.
 
 ## Running on Colab
 
-Open `notebooks/run_experiment.ipynb` in Colab with an L4 runtime, set the config cell and run
+For the main experiment use `notebooks/run_package.ipynb` (above). For a single run, open
+`notebooks/run_experiment.ipynb` in Colab with an L4 runtime, set the config cell and run
 all cells. The notebook clones this repository, writes results to Google Drive and resumes
 after a disconnect. `notebooks/analyze.ipynb` builds the tables and plots from all runs.
 
@@ -71,13 +110,17 @@ because every bit position of a class gets the same number of trials.
 Results layout:
 
 ```
-<results_root>/<study>/<model>/<task>/<format>_<dtype>/
+<results_root>/<study>/<model>/<task>/<format>_<dtype>[_<variant>]/
     run_info.json       settings, versions, GPU, git commit
     golden.jsonl        fault-free output per question
     constant_bits.json  bit positions that never change, per tensor and class
     trials_<class>.csv  one row per trial
     persistent_<class>_b<bit>.csv   optional persistent-fault runs
+    DONE / FAILED       written by the package runner
 ```
+
+The analysis also reports every table with near-tie questions left out (MMLU questions whose
+two best letters are within 0.1 in logit at golden; suffix `_no_near_tie`).
 
 ## Local tests
 

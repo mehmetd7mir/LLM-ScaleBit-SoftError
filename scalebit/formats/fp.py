@@ -44,15 +44,22 @@ class FP(Format):
         return float_role(self.word_bit(cls, bit), self.mant_bits, self.word_bits)
 
     @torch.no_grad()
-    def flip(self, L, cls, field, bit):
+    def flip(self, L, cls, field, bit, extra=()):
+        """The weight is its own stored word: flip the bit(s) in place. With clamp on, the read
+        value is guarded; restore writes the saved raw word back, so it is bit-exact either way."""
         layer = self.layers[L]
         o, i = divmod(field, layer.in_features)
         w = layer.module.weight.data
-        old_v = float(w[o, i])
-        xor_bit(w, (o, i), self.word_bit(cls, bit))
-        return {"L": L, "o": o, "i": i, "bit": self.word_bit(cls, bit),
-                "old_value": fmt_value(old_v), "new_value": fmt_value(float(w[o, i]))}
+        raw = w[o, i].clone()
+        old_v = float(raw)
+        for b in (bit, *extra):
+            xor_bit(w, (o, i), self.word_bit(cls, b))
+        new_v = float(w[o, i])
+        if self.clamp:
+            w[o, i] = self._guard(w[o, i:i + 1].float(), layer)[0].to(w.dtype)
+        return {"L": L, "o": o, "i": i, "raw": raw,
+                "old_value": fmt_value(old_v), "new_value": fmt_value(new_v)}
 
     @torch.no_grad()
     def restore(self, h):
-        xor_bit(self.layers[h["L"]].module.weight.data, (h["o"], h["i"]), h["bit"])
+        self.layers[h["L"]].module.weight.data[h["o"], h["i"]] = h["raw"]

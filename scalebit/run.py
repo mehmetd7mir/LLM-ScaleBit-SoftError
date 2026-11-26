@@ -1,10 +1,22 @@
 """Experiment runner: load model, convert to a format, compute golden outputs, run fault
 trials, write everything to CSV. Every step resumes where it stopped.
 
-Results go to  <results_root>/<study>/<model>/<task>/<format>_<dtype>/
+Results go to  <results_root>/<study>/<model>/<task>/<format>_<dtype>[_<variant>]/
     run_info.json        settings, versions, GPU, git commit (one entry per session)
     golden.jsonl         fault-free output per question
     trials_<class>.csv   one row per trial
+    DONE                 written by the package runner when a run is complete
+
+Variants (all optional; the default is the main measurement):
+    fault="double"           two adjacent bits of the same stored word flip together
+                             (bit b and b-1; bit 0 pairs with bit 1). ECC (SECDED) detects
+                             but cannot correct such a fault.
+    protection="constant"    the decoder forces the bits that are constant in a tensor back to
+                             their known value (no extra memory); with "+tmr" the NVFP4 tensor
+                             scale is also kept in three copies and read by majority vote.
+    protection="clamp"       every recomputed weight is clamped to the fault-free range of its
+                             layer, NaN -> 0 (range-check baseline).
+Trials of a variant use the same seeds as the main run, so the two are paired trial by trial.
 """
 
 import csv
@@ -48,12 +60,33 @@ class Config:
     max_new_tokens: int = 512
     seed: int = 2026
     restore_check_every: int = 50
+    bits: dict = None              # class -> bit positions to run (None = all positions)
+    fault: str = "single"          # single | double
+    protection: str = "none"       # none | constant | constant+tmr | clamp
+
+    def variant(self):
+        parts = []
+        if self.protection != "none":
+            parts.append(self.protection.replace("+", "_"))
+        if self.fault == "double":
+            parts.append("2bit")
+        return "_".join(parts)
 
     def out_dir(self):
+        assert self.fault in ("single", "double"), self.fault
+        assert self.protection in ("none", "constant", "constant+tmr", "clamp"), self.protection
+        name = f"{self.fmt}_{DTYPE_TAG[self.dtype]}"
+        if self.variant():
+            name += "_" + self.variant()
         d = os.path.join(self.results_root, self.study, self.model_id.split("/")[-1], self.task,
-                         f"{self.fmt}_{DTYPE_TAG[self.dtype]}")
+                         name)
         os.makedirs(d, exist_ok=True)
         return d
+
+    def positions(self, cls, width):
+        if self.bits and cls in self.bits:
+            return [b for b in self.bits[cls] if 0 <= b < width]
+        return list(range(width))
 
     def n_for(self, cls):
         return int(self.trials_override.get(cls, self.trials_per_bit))
@@ -110,6 +143,8 @@ class Experiment:
                               cfg.max_new_tokens, eos)
         self.classes = cfg.classes or list(self.fmt.classes)
         self.save_constant_bits()
+        if cfg.protection == "clamp":
+            self.fmt.enable_clamp()
         self.write_run_info(setup_seconds=round(time.time() - t0, 1))
         print(f"{self.fmt.name}: {len(self.fmt.layers)} layers, {self.prep_info}")
         print(f"results: {self.dir}")
@@ -152,6 +187,7 @@ class Experiment:
         classes = list(self.fmt.classes) if not self.fmt.metadata_classes else \
             list(self.fmt.metadata_classes)
         const = self.fmt.constant_bits(classes)
+        self.const = const
         path = os.path.join(self.dir, "constant_bits.json")
         with open(path, "w") as f:
             json.dump({c: [{str(b): v for b, v in layer.items()} for layer in layers]
@@ -162,7 +198,8 @@ class Experiment:
             share = {b: sum(n for n, l in zip(counts, layers) if b in l) / total
                      for b in range(self.fmt.classes[c])}
             fixed = [f"b{b}:{v:.2f}" for b, v in sorted(share.items(), reverse=True) if v > 0]
-            print(f"constant bits ({c}, share of fields): {' '.join(fixed) or 'none'}")
+            scope = " (checked across all layers)" if c in self.fmt.model_wide_classes() else ""
+            print(f"constant bits ({c}, share of fields){scope}: {' '.join(fixed) or 'none'}")
 
     # ------------------------------------------------------------------------ golden
     def golden(self):
@@ -216,6 +253,13 @@ class Experiment:
         """A high-impact bit must change the logits; after restore everything is bit-exact.
         The field is the first one where the flip makes the affected weights larger, so the
         test does not depend on whether that bit happened to be 0 or 1."""
+        clamp, self.fmt.clamp = self.fmt.clamp, False  # the check is about flip/restore itself
+        try:
+            return self._check_sanity(layer, qid)
+        finally:
+            self.fmt.clamp = clamp
+
+    def _check_sanity(self, layer, qid):
         cls, bit = self.fmt.sanity
         lay = self.fmt.layers[layer]
         w = lay.module.weight.data
@@ -263,7 +307,7 @@ class Experiment:
                 zlib.crc32(self.cfg.task.encode())]
         out = []
         for t in range(self.cfg.n_for(cls)):
-            for b in range(width):
+            for b in self.cfg.positions(cls, width):
                 rng = np.random.default_rng(base + [b, t])
                 L = int(rng.choice(len(counts), p=p))
                 out.append({"bit": b, "t": t, "layer": L,
@@ -271,9 +315,28 @@ class Experiment:
                             "qid": qids[int(rng.integers(0, len(qids)))]})
         return out
 
-    FIELDS = ["bit_class", "bit", "word_bit", "bit_role", "t", "layer", "layer_name", "field",
-              "qid", "outcome", "golden_pred", "pred", "golden_correct", "faulty_correct",
-              "diverge_pos", "old_value", "new_value", "seconds", "status"]
+    FIELDS = ["bit_class", "bit", "bit2", "word_bit", "bit_role", "t", "layer", "layer_name",
+              "field", "qid", "outcome", "golden_pred", "pred", "golden_correct",
+              "faulty_correct", "diverge_pos", "old_value", "new_value", "corrected", "seconds",
+              "status"]
+
+    def fault_bits(self, cls, bit):
+        """Bits flipped by one trial: [bit] or, for double faults, bit and its neighbour."""
+        if self.cfg.fault != "double":
+            return [bit]
+        width = self.fmt.classes[cls]
+        return [bit, bit - 1 if bit > 0 else bit + 1] if width > 1 else [bit]
+
+    def surviving_bits(self, L, cls, bits):
+        """Bits that reach the computation after the configured protection corrects what it can."""
+        prot = self.cfg.protection
+        if prot.startswith("constant"):
+            if "tmr" in prot and cls in self.fmt.model_wide_classes():
+                return []  # three copies, majority vote: any fault in one copy is outvoted
+            const = self.const.get(cls, [])
+            fixed = const[L] if L < len(const) else {}
+            return [b for b in bits if b not in fixed]
+        return bits
 
     def run_class(self, cls):
         path = os.path.join(self.dir, f"trials_{cls}.csv")
@@ -289,25 +352,35 @@ class Experiment:
             for j, d in enumerate(_progress(todo, f"{self.fmt.name}/{cls}")):
                 it, gold = items[d["qid"]], self.gold[d["qid"]]
                 t0 = time.time()
-                h = self.fmt.flip(d["layer"], cls, d["field"], d["bit"])
-                try:
-                    r = self.task.judge(self.model, it, gold)
-                finally:
-                    self.fmt.restore(h)
+                bits = self.fault_bits(cls, d["bit"])
+                live = self.surviving_bits(d["layer"], cls, bits)
+                if live:
+                    h = self.fmt.flip(d["layer"], cls, d["field"], live[0], extra=live[1:])
+                    try:
+                        r = self.task.judge(self.model, it, gold)
+                    finally:
+                        self.fmt.restore(h)
+                    old_v, new_v = h["old_value"], h["new_value"]
+                else:  # the protection undid every flipped bit: the model is unchanged
+                    r = {"outcome": "masked", "pred": gold["pred"],
+                         "faulty_correct": int(bool(gold["correct"])), "diverge_pos": ""}
+                    old_v = new_v = ""
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 out.write({
-                    "bit_class": cls, "bit": d["bit"], "word_bit": self.fmt.word_bit(cls, d["bit"]),
+                    "bit_class": cls, "bit": d["bit"], "bit2": bits[1] if len(bits) > 1 else "",
+                    "word_bit": self.fmt.word_bit(cls, d["bit"]),
                     "bit_role": self.fmt.bit_role(cls, d["bit"]), "t": d["t"],
                     "layer": d["layer"], "layer_name": self.fmt.layers[d["layer"]].name,
                     "field": d["field"], "qid": d["qid"], "outcome": r["outcome"],
                     "golden_pred": gold["pred"], "pred": r["pred"],
                     "golden_correct": int(bool(gold["correct"])),
                     "faulty_correct": r["faulty_correct"], "diverge_pos": r["diverge_pos"],
-                    "old_value": h["old_value"], "new_value": h["new_value"],
+                    "old_value": old_v, "new_value": new_v,
+                    "corrected": len(bits) - len(live),
                     "seconds": round(time.time() - t0, 3), "status": "ok"})
                 k = self.cfg.restore_check_every
-                if k and (j + 1) % k == 0:
+                if k and (j + 1) % k == 0 and live:
                     if self.task.judge(self.model, it, gold)["outcome"] != "masked":
                         raise RuntimeError(f"restore check failed after trial {d}: the fault-free "
                                            "rerun no longer matches golden. Stop and report.")
@@ -319,6 +392,16 @@ class Experiment:
         for cls in self.classes:
             self.run_class(cls)
         summarize(self.dir)
+
+    def complete(self):
+        """True when every planned trial of every class is in its CSV."""
+        for cls in self.classes:
+            done = _done_keys(os.path.join(self.dir, f"trials_{cls}.csv"))
+            want = {(b, t) for t in range(self.cfg.n_for(cls))
+                    for b in self.cfg.positions(cls, self.fmt.classes[cls])}
+            if not want <= done:
+                return False
+        return True
 
     PERSIST_FIELDS = ["fault", "bit_class", "bit", "layer", "layer_name", "field", "old_value",
                       "new_value", "questions", "masked", "benign", "sdc", "visible",

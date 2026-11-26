@@ -15,7 +15,7 @@ def _pos(n=300):
         for b in range(width):
             k = n if (cls == "scale" and b == 7) else 0
             lo, hi = clopper_pearson(k, n)
-            rows.append({"model": "m", "task": "t", "format": "mxfp4", "dtype": "float16",
+            rows.append({"model": "m", "task": "t", "format": "mxfp4", "dtype": "float16", "variant": "base",
                          "class": cls, "bit": b, "n": n, "fail": k, "sdc": 0, "visible": k,
                          "benign": 0, "avf": k / n, "avf_lo": lo, "avf_hi": hi,
                          "fields_per_weight": fpw, "metadata": meta})

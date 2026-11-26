@@ -9,6 +9,14 @@ Definitions
                             y = FIT left
 Intervals are 95% Clopper-Pearson. Positions with zero failures still get an upper bound,
 which is what the pessimistic ("_hi") columns use.
+
+Every table carries a `variant` column: "base" for the main measurement, otherwise the run's
+protection and/or fault mode (e.g. "clamp", "2bit", "constant_tmr_2bit"). Variant runs usually
+cover only a few bit positions; `fit_with_variant` puts their AVF in place of the base AVF of
+those positions and keeps the base AVF everywhere else.
+
+Near-tie questions (MMLU golden margin below NEAR_TIE between the two best letters) flip on
+almost any perturbation. Tables with the suffix `_no_near_tie` leave those trials out.
 """
 
 import glob
@@ -20,6 +28,8 @@ import pandas as pd
 from scipy.stats import beta
 
 FAIL = ("sdc", "visible")
+KEYS = ["model", "task", "format", "dtype", "variant"]
+NEAR_TIE = 0.1
 
 
 def clopper_pearson(k, n, alpha=0.05):
@@ -45,13 +55,35 @@ def load(results_root):
         if os.path.exists(os.path.join(d, "constant_bits.json")):
             with open(os.path.join(d, "constant_bits.json")) as f:
                 const = json.load(f)
-        runs.append({"dir": d, "info": info, "trials": df, "constant_bits": const})
+        margin = {}
+        if os.path.exists(os.path.join(d, "golden.jsonl")):
+            with open(os.path.join(d, "golden.jsonl")) as f:
+                for line in f:
+                    if line.strip():
+                        g = json.loads(line)
+                        margin[g["qid"]] = g.get("margin")
+        runs.append({"dir": d, "info": info, "trials": df, "constant_bits": const,
+                     "margin": margin})
     return runs
+
+
+def variant_of(info):
+    parts = []
+    prot = info.get("protection", "none") or "none"
+    if prot != "none":
+        parts.append(prot.replace("+", "_"))
+    if info.get("fault", "single") == "double":
+        parts.append("2bit")
+    return "_".join(parts) or "base"
+
+
+def near_tie_qids(run, threshold=NEAR_TIE):
+    return {q for q, m in run.get("margin", {}).items() if m is not None and m < threshold}
 
 
 def _key(info):
     return {"model": info["model_id"].split("/")[-1], "task": info["task"],
-            "format": info["format_name"], "dtype": info["dtype"]}
+            "format": info["format_name"], "dtype": info["dtype"], "variant": variant_of(info)}
 
 
 def environment(runs):
@@ -68,24 +100,40 @@ def environment(runs):
     return df
 
 
-def _protect(df, const):
+TMR_CLASSES = ("tensor_scale",)
+
+
+def _protect(df, const, tmr=False):
     """Trials whose flipped bit is constant in its layer count as masked: a decoder that forces
-    known-constant bits back to their value corrects exactly these flips."""
-    if not const:
+    known-constant bits back to their value corrects exactly these flips. With `tmr`, flips in
+    a class kept in three copies (the NVFP4 tensor scale) are outvoted and also count as masked.
+    Only single-bit trials can be corrected this way after the fact; double-bit trials need a
+    run with protection on (a partly corrected word is a different fault)."""
+    if not const and not tmr:
         return df
-    hit = [str(b) in const.get(c, [{}] * (L + 1))[L] if c in const else False
-           for c, L, b in zip(df.bit_class, df.layer, df.bit)]
+    const = const or {}
+    single = df["bit2"].isna() | (df["bit2"].astype(str) == "") if "bit2" in df else \
+        pd.Series(True, index=df.index)
+
+    def fixed(c, L, b):
+        layers = const.get(c)
+        return bool(layers) and L < len(layers) and str(b) in layers[L]
+
+    hit = [s and (fixed(c, L, b) or (tmr and c in TMR_CLASSES))
+           for s, c, L, b in zip(single, df.bit_class, df.layer, df.bit)]
     df = df.copy()
     df.loc[hit, "outcome"] = "masked"
     return df
 
 
-def avf_by_position(runs, protected=False):
+def avf_by_position(runs, protected=False, tmr=False, drop_near_tie=False):
     rows = []
     for r in runs:
         i, df = r["info"], r["trials"]
-        if protected:
-            df = _protect(df, r.get("constant_bits"))
+        if protected or tmr:
+            df = _protect(df, r.get("constant_bits") if protected else None, tmr=tmr)
+        if drop_near_tie:
+            df = df[~df.qid.isin(near_tie_qids(r))]
         for (cls, b), g in df.groupby(["bit_class", "bit"]):
             n = len(g)
             k = int(g.outcome.isin(FAIL).sum())
@@ -106,7 +154,7 @@ def avf_by_class(pos):
     same number of trials and holds the same number of bits, so the pooled share equals the
     bit-weighted average, and one Clopper-Pearson interval on the pooled counts is valid
     (and much tighter than adding up per-position bounds)."""
-    keys = ["model", "task", "format", "dtype", "class"]
+    keys = KEYS + ["class"]
     out = pos.groupby(keys).agg(n=("n", "sum"), fail=("fail", "sum"), sdc=("sdc", "sum"),
                                 visible=("visible", "sum"), benign=("benign", "sum"),
                                 positions=("bit", "count"),
@@ -125,7 +173,7 @@ def fit_table(pos):
     cls = avf_by_class(pos)
     cls = cls.assign(fit=cls.bits_per_weight * cls.avf, fit_lo=cls.bits_per_weight * cls.avf_lo,
                      fit_hi=cls.bits_per_weight * cls.avf_hi)
-    keys = ["model", "task", "format", "dtype"]
+    keys = KEYS
     rows = []
     for k, g in cls.groupby(keys):
         meta, elem = g[g.metadata], g[~g.metadata]
@@ -142,27 +190,76 @@ def fit_table(pos):
         })
         rows.append(row)
     df = pd.DataFrame(rows)
-    base = df[df.format.isin(["fp16", "bf16", "fp32"])].set_index(["model", "task", "dtype"])
-    df["fit_vs_fp"] = [r.fit / base.fit.get((r.model, r.task, r.dtype), np.nan)
-                       for r in df.itertuples()]
-    # pessimistic ratio: this format at its upper bound against the baseline at its lower bound
-    df["fit_vs_fp_worst"] = [r.fit_hi / base.fit_lo.get((r.model, r.task, r.dtype), np.nan)
-                             for r in df.itertuples()]
+    if df.empty:
+        return df
+    base = df[df.format.isin(["fp16", "bf16", "fp32"])].set_index(
+        ["model", "task", "dtype", "variant"])
+    # against the FP baseline of the same variant, else the unprotected base FP run
+    def ref(r, col):
+        for v in (r.variant, "base"):
+            x = base[col].get((r.model, r.task, r.dtype, v), np.nan)
+            if not (isinstance(x, float) and np.isnan(x)):
+                return x
+        return np.nan
+    with np.errstate(divide="ignore", invalid="ignore"):
+        df["fit_vs_fp"] = [r.fit / ref(r, "fit") for r in df.itertuples()]
+        # pessimistic ratio: this format at its upper bound against the baseline at its lower
+        # bound
+        df["fit_vs_fp_worst"] = [r.fit_hi / ref(r, "fit_lo") for r in df.itertuples()]
     return df
+
+
+def fit_with_variant(pos, variant):
+    """FIT of the base runs with the AVF of the positions a variant run covered replaced by the
+    variant's AVF (e.g. clamp measured on the metadata bits only). Positions the variant did not
+    cover keep their base AVF; rows are labelled with the variant."""
+    base = pos[pos.variant == "base"]
+    var = pos[pos.variant == variant]
+    if var.empty:
+        return pd.DataFrame()
+    k = ["model", "task", "format", "dtype", "class", "bit"]
+    covered = set(map(tuple, var[k].values))
+    have = {tuple(x[:4]) for x in covered}
+    keep = base[[tuple(x) not in covered and tuple(x[:4]) in have for x in base[k].values]]
+    mixed = pd.concat([keep, var], ignore_index=True).assign(variant=variant)
+    return fit_table(mixed)
+
+
+def protection_comparison(runs):
+    """Per bit position that some variant covered: AVF with no protection, with constant-bit
+    protection (from the base trials), and in each variant run (paired seeds)."""
+    pos = avf_by_position(runs)
+    prot = avf_by_position([r for r in runs if variant_of(r["info"]) == "base"], protected=True,
+                           tmr=True)
+    k = ["model", "task", "format", "dtype", "class", "bit"]
+    var = pos[pos.variant != "base"]
+    if var.empty:
+        return pd.DataFrame()
+    out = pos[pos.variant == "base"][k + ["role", "n", "fail", "avf"]].rename(
+        columns={"n": "n_base", "fail": "fail_base", "avf": "avf_base"})
+    p = prot[k + ["fail", "avf"]].rename(columns={"fail": "fail_constant_tmr",
+                                                  "avf": "avf_constant_tmr"})
+    out = out.merge(p, on=k, how="left")
+    for v, g in var.groupby("variant"):
+        g = g[k + ["n", "fail", "avf"]].rename(columns={"n": f"n_{v}", "fail": f"fail_{v}",
+                                                         "avf": f"avf_{v}"})
+        out = out.merge(g, on=k, how="left")
+    cols = [c for c in out.columns if c.startswith("n_") and c != "n_base"]
+    return out[out[cols].notna().any(axis=1)].reset_index(drop=True)
 
 
 def se_amplification(pos):
     """Per-bit AVF of a metadata class over the per-bit AVF of the element class."""
     cls = avf_by_class(pos)
     rows = []
-    for k, g in cls.groupby(["model", "task", "format", "dtype"]):
+    for k, g in cls.groupby(KEYS):
         el = g[g["class"] == "element"]
         if el.empty:
             continue
         e, e_hi = float(el.avf.iloc[0]), float(el.avf_hi.iloc[0])
-        for r in g[g.metadata].itertuples():
-            rows.append({"model": k[0], "task": k[1], "format": k[2], "dtype": k[3],
-                         "metadata": r[5], "se_amp": r.avf / e if e > 0 else np.nan,
+        for r in g[g.metadata].rename(columns={"class": "cls"}).itertuples():
+            rows.append({**dict(zip(KEYS, k)),
+                         "metadata": r.cls, "se_amp": r.avf / e if e > 0 else np.nan,
                          "se_amp_min": r.avf / e_hi if e_hi > 0 else np.nan})
     return pd.DataFrame(rows)
 
@@ -172,22 +269,34 @@ def protection_curve(pos):
     AVF itself). Cost = protected stored bits per weight; a concrete scheme (parity, duplication,
     range check) scales this cost, the order stays the same."""
     rows = []
-    for k, g in pos.groupby(["model", "task", "format", "dtype"]):
+    for k, g in pos[pos.variant == "base"].groupby(KEYS):
         g = g.assign(fit=g.fields_per_weight * g.avf).sort_values("avf", ascending=False)
         total = g.fit.sum()
         cost, left = 0.0, total
-        rows.append({"model": k[0], "task": k[1], "format": k[2], "dtype": k[3], "step": 0,
+        rows.append({**dict(zip(KEYS, k)), "step": 0,
                      "protected": "", "protected_bits_per_weight": 0.0, "fit_left": total,
                      "fit_left_share": 1.0})
-        for step, r in enumerate(g.itertuples(), 1):
+        for step, r in enumerate(g.rename(columns={"class": "cls"}).itertuples(), 1):
             if r.fit <= 0:
                 break
             cost += r.fields_per_weight
             left -= r.fit
-            rows.append({"model": k[0], "task": k[1], "format": k[2], "dtype": k[3], "step": step,
-                         "protected": f"{r[5]}:b{r.bit}", "protected_bits_per_weight": cost,
+            rows.append({**dict(zip(KEYS, k)), "step": step,
+                         "protected": f"{r.cls}:b{r.bit}", "protected_bits_per_weight": cost,
                          "fit_left": max(left, 0.0),
                          "fit_left_share": max(left, 0.0) / total if total > 0 else np.nan})
+    return pd.DataFrame(rows)
+
+
+def near_tie_table(runs, threshold=NEAR_TIE):
+    rows = []
+    for r in runs:
+        q = sorted(near_tie_qids(r, threshold))
+        if r["margin"] and any(m is not None for m in r["margin"].values()):
+            rows.append({**_key(r["info"]), "near_tie_questions": len(q),
+                         "qids": " ".join(map(str, q)),
+                         "trials_on_near_tie": int(r["trials"].qid.isin(q).sum()),
+                         "trials": len(r["trials"])})
     return pd.DataFrame(rows)
 
 
@@ -219,15 +328,31 @@ def report(results_root, out_dir=None, plots=True):
         raise FileNotFoundError(f"no results under {results_root}")
     tables = {"environment": environment(runs)}
     pos = avf_by_position(runs)
+    base_runs = [r for r in runs if variant_of(r["info"]) == "base"]
+    pos_base = pos[pos.variant == "base"]
+    nt = avf_by_position(base_runs, drop_near_tie=True)
     tables.update({"avf_by_position": pos, "avf_by_class": avf_by_class(pos),
-                   "fit": fit_table(pos), "se_amplification": se_amplification(pos),
+                   "fit": fit_table(pos_base), "se_amplification": se_amplification(pos_base),
                    "protection_curve": protection_curve(pos),
-                   "fit_constant_bits_protected": fit_table(avf_by_position(runs, protected=True)),
+                   "fit_constant_bits_protected": fit_table(avf_by_position(base_runs,
+                                                                            protected=True)),
+                   "fit_constant_bits_tmr_protected": fit_table(
+                       avf_by_position(base_runs, protected=True, tmr=True)),
+                   "avf_by_position_no_near_tie": nt,
+                   "fit_no_near_tie": fit_table(nt),
+                   "fit_constant_bits_tmr_protected_no_near_tie": fit_table(
+                       avf_by_position(base_runs, protected=True, tmr=True,
+                                       drop_near_tie=True)),
+                   "near_tie_questions": near_tie_table(base_runs),
+                   "protection_comparison": protection_comparison(runs),
                    "persistent": persistent_table(results_root)})
+    for v in sorted(set(pos.variant) - {"base"}):
+        if "2bit" not in v:  # a 2-bit fault is another fault model, not a protected FIT
+            tables[f"fit_{v}"] = fit_with_variant(pos, v)
     for name, df in tables.items():
         df.to_csv(os.path.join(out_dir, f"{name}.csv"), index=False)
     if plots:
-        _plots(pos, tables["protection_curve"], out_dir)
+        _plots(pos_base, tables["protection_curve"], out_dir)
     print(f"tables written to {out_dir}")
     return tables
 
@@ -236,7 +361,7 @@ def _plots(pos, curve, out_dir):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    for k, g in pos.groupby(["model", "task", "format", "dtype"]):
+    for k, g in pos.groupby(KEYS):
         classes = list(dict.fromkeys(g["class"]))
         fig, axes = plt.subplots(1, len(classes), figsize=(4 * len(classes), 3), squeeze=False)
         for ax, cls in zip(axes[0], classes):

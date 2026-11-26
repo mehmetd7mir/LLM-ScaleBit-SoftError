@@ -8,6 +8,10 @@ bit-exact again after every trial.
 
 Field indices are row-major over the stored array of each class, e.g. for a per-block scale
 `field = row * n_blocks + block`.
+
+Clamp (an optional read-side guard, used as a baseline for constant-bit protection): every
+recomputed weight is put through nan_to_num(0) and clamped to the fault-free [min, max] of its
+layer. Turn it on with `enable_clamp()` after `prepare()`, while the model is still fault-free.
 """
 
 import zlib
@@ -34,6 +38,7 @@ class Format:
     def __init__(self, dtype):
         self.dtype = dtype
         self.layers = []
+        self.clamp = False
 
     # -- to implement -------------------------------------------------------------
     def prepare(self, model, targets):
@@ -79,13 +84,37 @@ class Format:
         else:
             w[o, cols] = values
 
+    # -- clamp guard ----------------------------------------------------------------
     @torch.no_grad()
-    def flip(self, L, cls, field, bit):
+    def enable_clamp(self):
+        """Record each layer's fault-free weight range; from now on every recomputed weight is
+        clamped into it (NaN -> 0). Call on the fault-free model."""
+        for layer in self.layers:
+            w = layer.module.weight.data
+            finite = w[torch.isfinite(w)]
+            layer.wrange = (float(finite.min()), float(finite.max()))
+        self.clamp = True
+
+    def _guard(self, values, layer):
+        if not self.clamp:
+            return values
+        lo, hi = layer.wrange
+        return torch.nan_to_num(values, nan=0.0).clamp(lo, hi)
+
+    @torch.no_grad()
+    def flip(self, L, cls, field, bit, extra=()):
+        """Flip `bit` (and the bits in `extra`, same field) of one stored value; recompute the
+        weights that depend on it. Several bits give a multi-bit fault in one word."""
         layer = self.layers[L]
-        undo, region, old_v, new_v = self._apply(layer, cls, field, bit)
+        undo, old_v, new_v, region = [], None, None, None
+        for b in (bit, *extra):
+            u, region, ov, nv = self._apply(layer, cls, field, b)
+            undo += u
+            old_v = ov if old_v is None else old_v
+            new_v = nv
         w = layer.module.weight.data
         saved = self._get(w, region).clone()
-        values = self._recompute(layer, region)
+        values = self._guard(self._recompute(layer, region), layer)
         self._set(w, region, values.to(device=w.device, dtype=w.dtype))
         return {"L": L, "undo": undo, "region": region, "saved": saved,
                 "old_value": old_v, "new_value": new_v}
@@ -101,29 +130,40 @@ class Format:
         """Raw stored values of one class in one layer, as integers (for bit statistics)."""
         raise NotImplementedError
 
+    @staticmethod
+    def _const_of(w, width):
+        const = {}
+        for b in range(width):
+            bits = (w >> b) & 1
+            lo, hi = int(bits.min()), int(bits.max())
+            if lo == hi:
+                const[b] = lo
+        return const
+
     @torch.no_grad()
     def constant_bits(self, classes=None):
         """For every layer and class: the bit positions that hold the same value in all fields,
         and that value. A decoder that forces these bits back to their known value corrects any
-        flip in them at no memory cost (one small pattern per tensor)."""
+        flip in them at no memory cost (one small pattern per tensor).
+
+        A class with a single value per layer (the NVFP4 tensor scale) has nothing to compare
+        inside a layer, so it is checked across all layers of the model instead: the pattern is
+        then one per model, and every layer gets the same dict."""
         out = {}
         for cls in classes or self.metadata_classes:
             width = self.classes[cls]
-            per_layer = []
-            for layer in self.layers:
-                w = self.stored_words(layer, cls)
-                const = {}
-                if w.numel() <= 1:  # a single value has nothing to compare against
-                    per_layer.append(const)
-                    continue
-                for b in range(width):
-                    bits = (w >> b) & 1
-                    lo, hi = int(bits.min()), int(bits.max())
-                    if lo == hi:
-                        const[b] = lo
-                per_layer.append(const)
-            out[cls] = per_layer
+            words = [self.stored_words(layer, cls).flatten() for layer in self.layers]
+            if words and all(w.numel() <= 1 for w in words):
+                const = self._const_of(torch.cat(words), width) if len(words) > 1 else {}
+                out[cls] = [dict(const) for _ in self.layers]
+                continue
+            out[cls] = [self._const_of(w, width) if w.numel() > 1 else {} for w in words]
         return out
+
+    def model_wide_classes(self):
+        """Classes whose constant bits are computed across layers (one value per layer)."""
+        return [c for c in self.classes
+                if self.layers and all(n <= 1 for n in self.field_counts(c))]
 
     @torch.no_grad()
     def fingerprint(self):
