@@ -111,6 +111,12 @@ def test_variants(tmp_path, patched):
     assert set(t["avf_by_position"].variant) == {"base", "clamp", "2bit", "constant_2bit"}
     assert "fit_clamp" in t and len(t["fit_clamp"]) == 1
     assert len(t["protection_comparison"]) == 1
+    from scalebit import paper
+    files = paper.write(t, str(tmp_path / "main"), str(tmp_path / "paper"))
+    names = {os.path.basename(f) for f in files}
+    assert {"tab_fit.tex", "tab_protection.tex", "tab_double.tex", "fig_avf.pdf",
+            "numbers.tex"} <= names
+    assert "Clamp" in open(tmp_path / "paper" / "tables" / "tab_protection.tex").read()
 
 
 def test_package_runner_done_marker_export_collect(tmp_path, patched, monkeypatch):
@@ -133,6 +139,20 @@ def test_package_runner_done_marker_export_collect(tmp_path, patched, monkeypatc
     main = packages.collect([z], str(tmp_path / "merged"))
     t = analysis.report(main, plots=False)
     assert len(t["fit"]) == 1 and len(t["persistent"]) == 1
+    # lead, on a laptop: zips -> merged results -> paper/results/
+    from scalebit import paper
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir()
+    (paper_dir / "main.tex").write_text("keep me")
+    t2 = paper.build([z], str(paper_dir))
+    assert (paper_dir / "main.tex").read_text() == "keep me"
+    nums = (paper_dir / "results" / "numbers.tex").read_text()
+    assert r"\csname R:fit/tiny/mmlu/fp32/mxfp4\endcsname" in nums
+    assert (paper_dir / "results" / "tables" / "tab_persistent.tex").exists()
+    assert len(t2["fit"]) == 1
+    paper.build([z], str(paper_dir))                       # second run replaces results/
+    with pytest.raises(FileExistsError):                   # never wipes a folder it did not make
+        paper.write(t2, main, str(paper_dir))
 
 
 def test_all_package_configs_build(tmp_path):

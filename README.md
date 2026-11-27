@@ -122,6 +122,20 @@ Results layout:
 The analysis also reports every table with near-tie questions left out (MMLU questions whose
 two best letters are within 0.1 in logit at golden; suffix `_no_near_tie`).
 
+## Paper files
+
+`scalebit/paper.py` turns the analysis into what the paper includes, on a laptop (CPU, no model):
+
+```
+python -m scalebit.paper --paper path/to/paper zulal_*.zip mehmet_*.zip mustafa_*.zip
+```
+
+It merges the zips into `<folder of the first zip>/_merged/`, writes the CSV tables there, and
+writes `path/to/paper/results/`: `tables/*.tex` (bare `tabular`s), `figures/*.pdf` and
+`numbers.tex`, which defines every number the text uses as `\R{key}` (all keys are listed at the
+top of the file). Only `results/` is replaced, and only if this tool made it. The last cell of
+`notebooks/analyze.ipynb` does the same on Colab.
+
 ## Local tests
 
 ```
