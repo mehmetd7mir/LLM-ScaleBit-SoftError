@@ -76,12 +76,12 @@ in `LLM-ScaleBit-Results/_incoming/` and runs `notebooks/analyze.ipynb`.
 
 | package | model | runs | L4 hours [estimate] |
 |---|---|---|---|
-| `zulal` | Qwen2.5-3B-Instruct | MMLU + GSM8K (5 formats), BF16 sub-study, clamp and 2-bit runs, cost benchmark | ~7 |
-| `mehmet` | Qwen2.5-7B-Instruct | MMLU + GSM8K (5 formats) | ~7 |
-| `mustafa` | Llama-3.1-8B-Instruct | MMLU + GSM8K (5 formats) | ~7 |
+| `zulal` | Qwen2.5-3B-Instruct | MMLU + ARC + GSM8K (5 formats), BF16 sub-study, clamp and 2-bit runs, cost benchmark | ~8 |
+| `mehmet` | Qwen2.5-7B-Instruct | MMLU + ARC + GSM8K (5 formats) | ~8.5 |
+| `mustafa` | Llama-3.1-8B-Instruct | MMLU + ARC + GSM8K (5 formats) | ~9.5 |
 
-Trials per bit position: MMLU 300 (element 1000, tensor scale 30); GSM8K 100 (element 300,
-tensor scale 10). Persistent faults: 20 on the critical bit of each format, MMLU.
+Trials per bit position: MMLU 300 (element 1000, tensor scale 30); ARC 200 (element 500,
+tensor scale 20); GSM8K 100 (element 300, tensor scale 10). Persistent faults: 20 on the critical bit of each format, MMLU.
 
 The stored arrays live on the CPU and the dequantized weights live on the GPU. A flip
 recomputes only the weights that depend on the flipped bit: one element, one block or group,
@@ -89,13 +89,22 @@ or, for the NVFP4 tensor scale, the whole layer.
 
 ## Tasks
 
-- **`mmlu`:** tinyMMLU, 100 questions. One forward pass picks the answer from the logits of
-  A/B/C/D.
+- **`mmlu`:** MMLU (`cais/mmlu`), 500 test questions drawn evenly from the 57 subjects with a
+  fixed seed; the standard 5-shot prompt (identical to tinyMMLU's). One forward pass picks the
+  answer from the logits of A/B/C/D.
+- **`arc`:** ARC-Challenge (`allenai/ai2_arc`), 500 of the 4-choice test questions with a fixed
+  seed, 5-shot prompt in the same format.
+- **`tinymmlu`:** tinyMMLU, 100 questions (used by the pilot and the October comparison).
 - **`gsm8k`:** tinyGSM8K, 100 questions, greedy decoding (up to 512 tokens; goldens that hit
   the limit are left out of the trials). A faulty run is first checked with a
   single teacher-forced pass over the golden tokens. If every argmax matches, the output is
   identical and no generation is needed. Otherwise generation continues from the first
   divergent token and the final number is compared with the golden answer.
+
+A trial evaluates one question, so a larger question pool costs only the golden run.
+Persistent faults use the first 100 questions of the (balanced, shuffled) MMLU list. Dataset
+revisions are pinned in `scalebit/tasks.py`. Result folders written before v3.0.0 (whose `mmlu`
+was tinyMMLU) are refused by the package runner and by `scalebit.paper`.
 
 ## Running on Colab
 

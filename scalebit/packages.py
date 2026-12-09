@@ -5,10 +5,13 @@ Each person opens notebooks/run_package.ipynb, sets PERSON and runs all cells. R
 into <results_root>/GONDERILECEKLER/ (Turkish: "to send"). The lead unzips every package into one folder and runs the
 analysis (notebooks/analyze.ipynb). Packages never write to the same folder.
 
-    zulal    Qwen2.5-3B-Instruct  MMLU + GSM8K, BF16 compute sub-study, protection and
+    zulal    Qwen2.5-3B-Instruct  MMLU + ARC + GSM8K, BF16 compute sub-study, protection and
                                   2-bit fault runs, protection cost benchmark
-    mehmet   Qwen2.5-7B-Instruct  MMLU + GSM8K
-    mustafa  Llama-3.1-8B-Instruct MMLU + GSM8K (gated model: needs HF_TOKEN with Meta access)
+    mehmet   Qwen2.5-7B-Instruct  MMLU + ARC + GSM8K
+    mustafa  Llama-3.1-8B-Instruct MMLU + ARC + GSM8K (gated model: needs HF_TOKEN with Meta access)
+
+MMLU and ARC have 500 questions each; a trial evaluates one question, so the question count
+changes only the golden run (and nothing in the trial cost).
 
 A run that is complete gets a DONE file and is skipped without loading the model, so running
 the notebook again after a disconnect only does what is left.
@@ -33,6 +36,7 @@ EXPORT_DIR = "GONDERILECEKLER"  # the folder each person sends to the lead at th
 
 # trials per bit position: (default, per-class override)
 MMLU_TRIALS = (300, {"element": 1000, "tensor_scale": 30})
+ARC_TRIALS = (200, {"element": 500, "tensor_scale": 20})
 GSM8K_TRIALS = (100, {"element": 300, "tensor_scale": 10})
 BF16_TRIALS = (300, {"element": 300, "tensor_scale": 30})
 CLAMP_TRIALS = (100, {"tensor_scale": 10})
@@ -61,6 +65,7 @@ def _run(model, fmt, task, dtype="float16", trials=MMLU_TRIALS, persist=False, *
 
 def _main_runs(model):
     runs = [_run(model, f, "mmlu", persist=True) for f in FORMATS]
+    runs += [_run(model, f, "arc", trials=ARC_TRIALS) for f in FORMATS]
     runs += [_run(model, f, "gsm8k", trials=GSM8K_TRIALS) for f in FORMATS]
     return runs
 
@@ -92,6 +97,7 @@ PACKAGES = {
 _SEC = {"qwen3b": 0.12, "qwen7b": 0.21, "llama8b": 0.23}
 _GSM8K_FACTOR = 3.0      # teacher-forced check plus generation when the text diverges
 _GOLDEN_GSM8K_H = 0.25   # per format, 7B
+_MC_QUESTIONS = 500      # golden run of mmlu and arc: one forward pass per question
 
 
 def _config(r, results_root):
@@ -144,6 +150,8 @@ def estimate_hours(person):
         h = planned_trials(r) * sec / 3600 + 0.05  # + load and convert
         if r["task"] == "gsm8k":
             h += _GOLDEN_GSM8K_H * base / _SEC["qwen7b"]
+        else:
+            h += _MC_QUESTIONS * base / 3600
         if r.get("persist"):
             h += r["persist"][2] * 100 * base / 3600
         total += h
@@ -156,6 +164,27 @@ def _dir(r, results_root):
         os.makedirs(d, exist_ok=True)
         return d
     return _config(r, results_root).out_dir()
+
+
+def stale(r, results_root):
+    """A result folder written by code before v3.0.0: its mmlu was tinyMMLU (100 questions),
+    and its run_info has no task_info. Such a folder must not be resumed or counted as done."""
+    if r.get("kind") == "overhead" or r["task"] not in ("mmlu", "arc"):
+        return False
+    path = os.path.join(_config(r, results_root).out_dir(), "run_info.json")
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path) as f:
+            info = json.load(f)[-1]
+    except (ValueError, IndexError):
+        return False
+    return not info.get("task_info")
+
+
+STALE_MSG = ("Results from an older code version are in {root} ({n} runs). They use other "
+             "questions and must not be mixed in. Rename that folder on Google Drive (for example "
+             "to LLM-ScaleBit-Results_old), then Run all again.")
 
 
 def _done_rows(path):
@@ -184,13 +213,17 @@ def status(person, results_root):
         if r.get("persist"):
             cls, bit, n = r["persist"]
             pers = f"{_done_rows(os.path.join(d, f'persistent_{cls}_b{bit}.csv'))}/{n}"
-        state = "done" if os.path.exists(os.path.join(d, "DONE")) else \
+        state = "OLD DATA" if stale(r, results_root) else \
+            "done" if os.path.exists(os.path.join(d, "DONE")) else \
             ("failed" if os.path.exists(os.path.join(d, "FAILED")) else
              ("started" if done else "todo"))
         rows.append({"#": i, "run": label(r), "trials": f"{done}/{want}", "persistent": pers,
                      "state": state})
     df = pd.DataFrame(rows)
     left = sum(1 for x in rows if x["state"] != "done")
+    old = sum(1 for x in rows if x["state"] == "OLD DATA")
+    if old:
+        print("STOP: " + STALE_MSG.format(root=results_root, n=old))
     print(f"{person}: {len(rows) - left}/{len(rows)} runs done; "
           f"full package about {estimate_hours(person):.1f} L4 hours [estimate]")
     return df
@@ -201,6 +234,9 @@ def run_package(person, results_root, only=None):
     import torch
     from .run import Experiment
     report = []
+    old = [r for r in PACKAGES[person] if stale(r, results_root)]
+    if old:
+        raise RuntimeError(STALE_MSG.format(root=results_root, n=len(old)))
     for i, r in enumerate(PACKAGES[person], 1):
         if only and i not in only:
             continue

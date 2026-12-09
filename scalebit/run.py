@@ -45,7 +45,7 @@ TARGET_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj"
 class Config:
     model_id: str
     fmt: str                       # fp | int4_rtn | int4_gptq | mxfp4 | nvfp4
-    task: str                      # mmlu | gsm8k
+    task: str                      # mmlu | arc | gsm8k | tinymmlu
     results_root: str
     study: str = "main"
     dtype: str = "float16"
@@ -56,7 +56,8 @@ class Config:
     trials_override: dict = dataclasses.field(
         default_factory=lambda: {"element": 1000, "tensor_scale": 30})
     classes: list = None           # None = all classes of the format
-    n_questions: int = None        # None = all 100
+    n_questions: int = None        # None = task default (mmlu/arc 500, gsm8k/tinymmlu 100)
+    persist_questions: int = 100   # persistent faults run on the first k usable questions
     max_new_tokens: int = 512
     seed: int = 2026
     restore_check_every: int = 50
@@ -162,6 +163,7 @@ class Experiment:
             "class_width": self.fmt.classes,
             "metadata_classes": list(self.fmt.metadata_classes),
             "n_weights": sum(l.out_features * l.in_features for l in self.fmt.layers),
+            "task_info": getattr(getattr(self, "task", None), "info", None),
         })
         try:
             import transformers
@@ -211,6 +213,12 @@ class Experiment:
                 for line in f:
                     g = json.loads(line)
                     done[g["qid"]] = g
+        items = {it["qid"]: it for it in self.task.items}
+        for q, g in done.items():  # a folder left by an older code version (other questions)
+            if q not in items or items[q].get("src") != g.get("src"):
+                raise RuntimeError(
+                    f"{path} belongs to another question set (results of an older code version "
+                    "in this folder). Rename the results folder on Drive and run again.")
         todo = [it for it in self.task.items if it["qid"] not in done]
         with open(path, "a") as f:
             for it in _progress(todo, "golden"):
@@ -411,8 +419,9 @@ class Experiment:
 
     def run_persistent(self, cls, bit, n_faults=20):
         """A memory fault stays until the model is reloaded, so it hits every later question.
-        Flip one bit, run every usable question with the fault in place, restore; repeat for
-        n_faults random fields. Answers: does one flip break a few answers or the whole model?"""
+        Flip one bit, run the first `persist_questions` usable questions with the fault in place,
+        restore; repeat for n_faults random fields. Answers: does one flip break a few answers or
+        the whole model? (Item order is a balanced shuffle, so the first k are a fair subset.)"""
         path = os.path.join(self.dir, f"persistent_{cls}_b{bit}.csv")
         done = set()
         if os.path.exists(path):
@@ -420,7 +429,7 @@ class Experiment:
             with open(path, newline="") as f:
                 done = {int(r["fault"]) for r in csv.DictReader(f) if r.get("status") == "ok"}
         counts = np.array(self.fmt.field_counts(cls), dtype=np.float64)
-        qids = self.usable_qids()
+        qids = self.usable_qids()[:self.cfg.persist_questions]
         items = {it["qid"]: it for it in self.task.items}
         base = [self.cfg.seed, zlib.crc32(b"persistent"), zlib.crc32(cls.encode()), bit]
         with _CSV(path, self.PERSIST_FIELDS, flush_every=1) as out:

@@ -30,8 +30,9 @@ def fake_task(n=12):
     t = MMLU.__new__(MMLU)
     t.letters = torch.tensor([10, 11, 12, 13])
     g = torch.Generator().manual_seed(1)
-    t.items = [{"qid": i, "ids": torch.randint(0, 64, (1, 20), generator=g), "answer": i % 4}
-               for i in range(n)]
+    t.items = [{"qid": i, "ids": torch.randint(0, 64, (1, 20), generator=g), "answer": i % 4,
+                "src": 100 + i} for i in range(n)]
+    t.info = {"dataset": "fake", "questions": n}
     return t
 
 
@@ -152,6 +153,14 @@ def test_package_runner_done_marker_export_collect(tmp_path, patched, monkeypatc
     assert (paper_dir / "results" / "tables" / "tab_persistent.tex").exists()
     assert len(t2["fit"]) == 1
     paper.build([z], str(paper_dir))                       # second run replaces results/
+    # a folder written by code before v3.0.0 (no task_info) is refused, not resumed
+    info_path = os.path.join(packages._config(runs[0], root).out_dir(), "run_info.json")
+    hist = json.load(open(info_path))
+    hist[-1].pop("task_info")
+    json.dump(hist, open(info_path, "w"))
+    assert packages.status("tester", root).state.iloc[0] == "OLD DATA"
+    with pytest.raises(RuntimeError, match="older code version"):
+        packages.run_package("tester", root)
     with pytest.raises(FileExistsError):                   # never wipes a folder it did not make
         paper.write(t2, main, str(paper_dir))
 
@@ -165,4 +174,15 @@ def test_all_package_configs_build(tmp_path):
             cfg = packages._config(r, str(tmp_path))
             assert packages.planned_trials(r) > 0
             assert cfg.out_dir().startswith(str(tmp_path / "main"))
-        assert 3 < packages.estimate_hours(person) < 10
+        assert 3 < packages.estimate_hours(person) < 12
+
+
+def test_golden_from_another_question_set_is_refused(tmp_path, patched):
+    ex = make(tmp_path, "mxfp4")
+    path = os.path.join(ex.dir, "golden.jsonl")
+    rows = [json.loads(x) for x in open(path)]
+    rows[0]["src"] = 999                     # as if written for other questions
+    with open(path, "w") as f:
+        f.write("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(RuntimeError, match="another question set"):
+        ex.golden()

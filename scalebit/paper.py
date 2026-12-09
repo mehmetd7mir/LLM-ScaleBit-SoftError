@@ -40,6 +40,8 @@ FP = ("fp16", "bf16", "fp32")
 DTYPE_TEX = {"float16": "FP16", "bfloat16": "BF16", "float32": "FP32"}
 CLASS_TEX = {"element": "E", "scale": "S", "zero": "Z", "tensor_scale": "T", "exponent": "X",
              "mantissa": "M", "sign": "Sg"}
+TASK_ORDER = ["mmlu", "arc", "gsm8k", "tinymmlu"]
+TASK_TEX = {"mmlu": "MMLU", "arc": "ARC", "gsm8k": "GSM8K", "tinymmlu": "tinyMMLU"}
 CLASS_ORDER = ["sign", "exponent", "mantissa", "element", "scale", "zero", "tensor_scale"]
 MARKER = ".scalebit_generated"
 CRITICAL = {"fp16": ("exponent", 4), "bf16": ("exponent", 7), "int4_rtn": ("scale", 14),
@@ -208,6 +210,12 @@ def _numbers(t, overhead, runs=()):
         N.set("red/range", _range(reds, lambda x: f"{x:.0f}" if x >= 10 else f"{x:.1f}"))
         N.set("metabits/range", _range(list(four.metadata_bit_share), lambda x: pct(x, 1)))
         N.set("metafit/range", _range(list(four.metadata_fit_share), pct))
+    for task in ("arc", "gsm8k"):  # the same headline ratio on the other tasks
+        other = _sel(fit, task=task, dtype=md)
+        other = other[~other.format.isin(FP)] if not other.empty else other
+        if not other.empty:
+            N.set(f"red/range/{task}", _range([_red(x) for x in other.fit_vs_fp],
+                                              lambda x: f"{x:.0f}" if x >= 10 else f"{x:.1f}"))
     nt = _sel(t.get("fit_no_near_tie"), task="mmlu", dtype=md)
     for r in nt.itertuples():
         k = f"{model_key(r.model)}/{r.task}/{DTYPE_TEX[r.dtype].lower()}/{r.format}"
@@ -391,8 +399,8 @@ def table_tasks(fit, dtype=None):
     if f.empty or f.task.nunique() < 2:
         return None
     models = _models(f)
-    tasks = [x for x in ("mmlu", "gsm8k") if x in set(f.task)]
-    header = ["Format"] + [x.upper().replace("GSM8K", "GSM8K") for m in models for x in tasks]
+    tasks = [x for x in TASK_ORDER if x in set(f.task)]
+    header = ["Format"] + [TASK_TEX.get(x, x) for m in models for x in tasks]
     header2 = " & " + " & ".join(rf"\multicolumn{{{len(tasks)}}}{{c}}{{{model_tex(m)}}}"
                                   for m in models)
     rows = []
@@ -589,6 +597,7 @@ def write(tables, results_root, out_dir):
     put("tab_fit", table_fit(t.get("fit")))
     put("tab_fit_no_near_tie", table_fit(t.get("fit_no_near_tie")))
     put("tab_fit_bf16", table_fit(t.get("fit"), dtype="bfloat16"))
+    put("tab_fit_arc", table_fit(t.get("fit"), task="arc"))
     put("tab_fit_gsm8k", table_fit(t.get("fit"), task="gsm8k"))
     put("tab_metadata", table_metadata(t.get("fit")))
     put("tab_persistent", table_persistent(t.get("persistent")))
@@ -646,6 +655,11 @@ def build(inputs, paper_dir, work_dir=None):
         print(f"{os.path.basename(p)}: {len(st) - len(todo)}/{len(st)} runs done")
         for r in todo.itertuples():
             print(f"    {r.state:6s} {r.run}")
+    for r in analysis.load(main):
+        i = r["info"]
+        if i["task"] in ("mmlu", "arc") and not (i.get("task_info") or {}).get("dataset"):
+            raise ValueError(f"{r['dir']}: {i['task']} results without task_info come from code "
+                             "before v3.0.0 (tinyMMLU); leave them out of the paper")
     tables = analysis.report(main)
     write(tables, main, os.path.join(paper_dir, "results"))
     return tables
