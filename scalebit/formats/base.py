@@ -152,12 +152,24 @@ class Format:
         out = {}
         for cls in classes or self.metadata_classes:
             width = self.classes[cls]
-            words = [self.stored_words(layer, cls).flatten() for layer in self.layers]
-            if words and all(w.numel() <= 1 for w in words):
-                const = self._const_of(torch.cat(words), width) if len(words) > 1 else {}
+            # One layer at a time: holding the words of every layer at once needs as much GPU
+            # memory as the model itself (FP16 baseline of a 7B model runs out of memory on L4).
+            per_layer, singles = [], []
+            for layer in self.layers:
+                w = self.stored_words(layer, cls).flatten()
+                if w.numel() > 1:
+                    per_layer.append(self._const_of(w, width))
+                    singles = None
+                else:
+                    per_layer.append({})
+                    if singles is not None:
+                        singles.append(w)
+                del w
+            if self.layers and singles is not None:
+                const = self._const_of(torch.cat(singles), width) if len(singles) > 1 else {}
                 out[cls] = [dict(const) for _ in self.layers]
                 continue
-            out[cls] = [self._const_of(w, width) if w.numel() > 1 else {} for w in words]
+            out[cls] = per_layer
         return out
 
     def model_wide_classes(self):
