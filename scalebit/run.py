@@ -241,8 +241,10 @@ class Experiment:
     @torch.no_grad()
     def check_determinism(self, n=5):
         bad = 0
-        n = min(n, len(self.task.items))
-        for it in self.task.items[:n]:
+        usable = set(self.usable_qids())  # unstable/truncated goldens are never used in trials
+        items = [it for it in self.task.items if it["qid"] in usable][:n]
+        n = len(items)
+        for it in items:
             r = self.task.judge(self.model, it, self.gold[it["qid"]])
             bad += r["outcome"] != "masked"
         print(f"determinism: {bad}/{n} fault-free reruns differ from golden (must be 0)")

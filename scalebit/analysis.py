@@ -51,6 +51,11 @@ def load(results_root):
             continue
         df = pd.concat(parts, ignore_index=True)
         df = df[df.status == "ok"]
+        # two Colab sessions on the same Drive folder append the same trials; count each once
+        n0 = len(df)
+        df = df.drop_duplicates(subset=["bit_class", "bit", "t"], keep="first")
+        if len(df) < n0:
+            print(f"WARNING: {n0 - len(df)} duplicate trials dropped in {d}")
         const = None
         if os.path.exists(os.path.join(d, "constant_bits.json")):
             with open(os.path.join(d, "constant_bits.json")) as f:
@@ -60,7 +65,10 @@ def load(results_root):
             with open(os.path.join(d, "golden.jsonl")) as f:
                 for line in f:
                     if line.strip():
-                        g = json.loads(line)
+                        try:
+                            g = json.loads(line)
+                        except json.JSONDecodeError:  # cut-off last line of an unfinished run
+                            continue
                         margin[g["qid"]] = g.get("margin")
         runs.append({"dir": d, "info": info, "trials": df, "constant_bits": const,
                      "margin": margin})
@@ -305,7 +313,7 @@ def persistent_table(results_root):
     rows = []
     for p in sorted(glob.glob(os.path.join(results_root, "**", "persistent_*.csv"), recursive=True)):
         df = pd.read_csv(p)
-        df = df[df.status == "ok"]
+        df = df[df.status == "ok"].drop_duplicates(subset=["fault"], keep="first")
         if df.empty:
             continue
         with open(os.path.join(os.path.dirname(p), "run_info.json")) as f:

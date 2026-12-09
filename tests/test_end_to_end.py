@@ -136,6 +136,7 @@ def test_package_runner_done_marker_export_collect(tmp_path, patched, monkeypatc
     assert list(st.state) == ["done", "done"]
     assert packages.run_package("tester", root) == []      # everything skipped
     z = packages.export("tester", root)
+    assert os.path.dirname(z) == os.path.join(root, "GONDERILECEKLER")
     main = packages.collect([z], str(tmp_path / "merged"))
     t = analysis.report(main, plots=False)
     assert len(t["fit"]) == 1 and len(t["persistent"]) == 1

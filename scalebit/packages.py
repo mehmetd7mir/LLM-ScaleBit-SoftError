@@ -2,7 +2,7 @@
 
 Each person opens notebooks/run_package.ipynb, sets PERSON and runs all cells. Results go to
 <results_root>/main/<model>/... on that person's own Drive; at the end `export()` zips them
-into <results_root>/_export/. The lead unzips every package into one folder and runs the
+into <results_root>/GONDERILECEKLER/ (Turkish: "to send"). The lead unzips every package into one folder and runs the
 analysis (notebooks/analyze.ipynb). Packages never write to the same folder.
 
     zulal    Qwen2.5-3B-Instruct  MMLU + GSM8K, BF16 compute sub-study, protection and
@@ -29,6 +29,7 @@ MODELS = {
                 "hugging-quants/Meta-Llama-3.1-8B-Instruct-GPTQ-INT4"),
 }
 FORMATS = ["fp", "int4_rtn", "int4_gptq", "mxfp4", "nvfp4"]
+EXPORT_DIR = "GONDERILECEKLER"  # the folder each person sends to the lead at the end
 
 # trials per bit position: (default, per-class override)
 MMLU_TRIALS = (300, {"element": 1000, "tensor_scale": 30})
@@ -254,9 +255,9 @@ def run_package(person, results_root, only=None):
 
 
 def export(person, results_root):
-    """Zip this package's results into <results_root>/_export/ for sending."""
+    """Zip this package's results into <results_root>/GONDERILECEKLER/ for sending."""
     models = sorted({r["model"] for r in PACKAGES[person]})
-    out = os.path.join(results_root, "_export")
+    out = os.path.join(results_root, EXPORT_DIR)
     os.makedirs(out, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M")
     staging = os.path.join("/tmp", f"scalebit_export_{person}")

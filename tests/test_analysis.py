@@ -45,3 +45,17 @@ def test_protect_marks_constant_bits_masked():
     const = {"scale": [{"7": 0}, {}]}
     out = _protect(df, const)
     assert list(out.outcome) == ["masked", "visible", "sdc"]
+
+
+def test_load_drops_duplicate_trials_and_cut_golden(tmp_path):
+    import json
+    from scalebit.analysis import load
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "run_info.json").write_text(json.dumps([{"model_id": "x/m"}]))
+    rows = "bit_class,bit,t,outcome,status\nscale,7,0,sdc,ok\nscale,7,1,masked,ok\n"
+    (d / "trials_scale.csv").write_text(rows + "scale,7,0,sdc,ok\n")  # second session repeat
+    (d / "golden.jsonl").write_text('{"qid": 1, "margin": 0.5}\n{"qid": 2, "mar')
+    r = load(str(tmp_path))[0]
+    assert len(r["trials"]) == 2
+    assert r["margin"] == {1: 0.5}

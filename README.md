@@ -71,7 +71,7 @@ read-side cost of each protection on one large layer.
 `scalebit/packages.py` splits the main experiment into three independent packages, one model
 each. Open `notebooks/run_package.ipynb` in Colab (L4), set `PERSON`, *Run all*. Results go to
 the person's own Drive; a complete run gets a `DONE` file and is skipped on the next *Run all*.
-At the end the notebook writes a zip to `LLM-ScaleBit-Results/_export/`. The lead puts all zips
+At the end the notebook writes a zip to `LLM-ScaleBit-Results/GONDERILECEKLER/` ("to send"). The lead puts all zips
 in `LLM-ScaleBit-Results/_incoming/` and runs `notebooks/analyze.ipynb`.
 
 | package | model | runs | L4 hours [estimate] |
