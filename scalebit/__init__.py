@@ -1,3 +1,3 @@
 """Bit-flip fault injection for 4-bit LLM weight formats, including metadata bits."""
 
-__version__ = "3.0.1"
+__version__ = "3.0.2"

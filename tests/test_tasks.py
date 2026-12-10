@@ -1,6 +1,6 @@
 from collections import Counter
 
-from scalebit.tasks import arc_rows, mc_block, mc_prompt, mmlu_sample
+from scalebit.tasks import arc_rows, extract_answer, mc_block, mc_prompt, mmlu_sample
 
 
 def test_mmlu_sample_is_balanced_and_fixed():
@@ -33,3 +33,15 @@ def test_arc_rows_maps_labels_and_skips_other_sizes():
         r["id"] = i
     assert arc_rows(rows) == [("q1", ["a", "b", "c", "d"], 2, "x1"),
                               ("q3", ["a", "b", "c", "d"], 3, "x3")]
+
+
+def test_extract_answer_survives_a_number_too_large_for_a_float():
+    assert extract_answer("#### " + "9" * 400 + "\n") == "inf"
+    assert extract_answer("#### -" + "9" * 400 + "\n") == "-inf"
+    assert extract_answer("so the answer is " + "1" * 500) == "inf"
+
+
+def test_extract_answer_normal_numbers():
+    for text, want in (("#### 1,920\n", "1920"), ("#### 106.12\n", "106.12"), ("#### 5.00\n", "5"),
+                       ("it is -3.0", "-3"), ("no number", "")):
+        assert extract_answer(text) == want

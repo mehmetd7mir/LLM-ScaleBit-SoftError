@@ -210,7 +210,8 @@ def extract_answer(text):
     s = s.replace(",", "").rstrip(".")
     try:
         x = float(s)
-        return str(int(x)) if x == int(x) else str(x)
+        # a faulty model can print hundreds of digits: float() gives inf, and int(inf) raises
+        return str(int(x)) if x.is_integer() else str(x)
     except ValueError:
         return s
 
