@@ -277,6 +277,21 @@ class GSM8K:
             return None, False
         return logits.argmax(-1).tolist(), True
 
+    @torch.no_grad()
+    def margins(self, model, item, tokens):
+        """(matches, margins): does greedy decoding still give exactly `tokens`, and how far the
+        best token is ahead of the second best at each of them. A trial that diverges where this
+        is tiny is a near-tie, not damage (the multiple-choice margin, per generated token)."""
+        if not tokens:
+            return False, []
+        full = torch.cat([item["ids"], torch.tensor([tokens], dtype=item["ids"].dtype,
+                                                    device=item["ids"].device)], 1)
+        logits = _forward(model, full, len(tokens) + 1)[:-1]
+        top2 = logits.topk(2, dim=-1)
+        m = (top2.values[:, 0].float() - top2.values[:, 1].float()).tolist()
+        # argmax, not topk: the two may order an exact tie differently
+        return logits.argmax(-1).tolist() == list(tokens), [round(x, 4) for x in m]
+
     def golden(self, model, item, max_fix=8):
         tokens, finite = self._generate(model, item["ids"], [])
         # Cached decoding and a full forward pass can disagree on near-ties. The golden sequence

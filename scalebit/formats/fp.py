@@ -29,6 +29,14 @@ class FP(Format):
             self.layers.append(Layer(name, mod))
         return {}
 
+    @torch.no_grad()
+    def enable_ceiling(self):
+        """Same rule applied to the weights themselves: the limit is the layer's largest |weight|.
+        Lets the uncompressed model be compared under the same protection."""
+        for layer in self.layers:
+            layer.scale_max = float(layer.module.weight.data.abs().max())
+        self.ceiling = True
+
     def field_counts(self, cls):
         return [l.out_features * l.in_features for l in self.layers]
 
@@ -55,6 +63,8 @@ class FP(Format):
         for b in (bit, *extra):
             xor_bit(w, (o, i), self.word_bit(cls, b))
         new_v = float(w[o, i])
+        if self.ceiling and not abs(new_v) <= layer.scale_max:
+            w[o, i] = 0.0  # out of the layer's range or NaN; 0 is the middle of the weights
         if self.clamp:
             w[o, i] = self._guard(w[o, i:i + 1].float(), layer)[0].to(w.dtype)
         return {"L": L, "o": o, "i": i, "raw": raw,

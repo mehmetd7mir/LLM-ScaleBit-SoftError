@@ -82,6 +82,10 @@ def variant_of(info):
         parts.append(prot.replace("+", "_"))
     if info.get("fault", "single") == "double":
         parts.append("2bit")
+    if info.get("site", "any") == "nan":
+        parts.append("nan")
+    if info.get("target", "layers") == "head":
+        parts.append("head")
     return "_".join(parts) or "base"
 
 

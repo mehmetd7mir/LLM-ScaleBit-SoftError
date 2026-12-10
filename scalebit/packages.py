@@ -13,6 +13,10 @@ analysis (notebooks/analyze.ipynb). Packages never write to the same folder.
 MMLU and ARC have 500 questions each; a trial evaluates one question, so the question count
 changes only the golden run (and nothing in the trial cost).
 
+    zulal2, mehmet2, mustafa2     second round, same models: our two protections (the "ceiling"
+                                  read guard and the NVFP4 safe codes), faults in lm_head, GSM8K
+                                  token margins; BF16 compute for the 7B and 8B models
+
 A run that is complete gets a DONE file and is skipped without loading the model, so running
 the notebook again after a disconnect only does what is left.
 """
@@ -40,6 +44,10 @@ ARC_TRIALS = (200, {"element": 500, "tensor_scale": 20})
 GSM8K_TRIALS = (100, {"element": 300, "tensor_scale": 10})
 BF16_TRIALS = (300, {"element": 300, "tensor_scale": 30})
 CLAMP_TRIALS = (100, {"tensor_scale": 10})
+NAN_TRIALS = (300, {})
+CEILING_TRIALS = (200, {})
+HEAD_TRIALS = (100, {"sign": 50, "mantissa": 30})
+BF16_TRIALS_2 = (200, {"tensor_scale": 20})
 DOUBLE_TRIALS = (300, {"tensor_scale": 30})
 PERSISTENT_FAULTS = 20
 
@@ -54,7 +62,8 @@ def danger_bit(fmt, dtype="float16"):
 
 def metadata_classes(fmt):
     return {"fp": ["exponent"], "int4_rtn": ["scale", "zero"], "int4_gptq": ["scale", "zero"],
-            "mxfp4": ["scale"], "nvfp4": ["scale", "tensor_scale"]}[fmt]
+            "mxfp4": ["scale"], "nvfp4": ["scale", "tensor_scale"],
+            "nvfp4_safe": ["scale", "tensor_scale"]}[fmt]
 
 
 def _run(model, fmt, task, dtype="float16", trials=MMLU_TRIALS, persist=False, **kw):
@@ -87,10 +96,51 @@ def _zulal():
     return runs
 
 
+def _second(m, bf16_main):
+    """Second round: our two protections, the lm_head, and what the main round left open. Quick
+    and decisive runs first. Protection runs repeat the seeds of the main MMLU runs, so every
+    trial has an unprotected twin there (safe codes: in the plain nvfp4 run next to it)."""
+    runs = []
+
+    def add(fmt, task, trials, study, dtype="float16", **kw):
+        runs.append(_run(m, fmt, task, dtype=dtype, trials=trials, study=study, **kw))
+
+    def protection(dt):
+        for f in ("nvfp4", "nvfp4_safe"):
+            add(f, "mmlu", NAN_TRIALS, "protect", dt, site="nan", classes=["scale"])
+        for f in FORMATS:
+            add(f, "mmlu", CEILING_TRIALS, "protect", dt, protection="ceiling",
+                classes=[metadata_classes(f)[0]])
+
+    protection("float16")
+    # lm_head: the one large weight matrix no format compresses. GSM8K, because a multiple-choice
+    # question only looks at four of its ~150,000 rows.
+    add("fp", "gsm8k", HEAD_TRIALS, "head", target="head")
+    add("fp", "gsm8k", HEAD_TRIALS, "head", target="head", protection="ceiling",
+        classes=["exponent"])
+    # safe codes: ordinary trials, and fault-free accuracy on the other tasks
+    add("nvfp4_safe", "mmlu", CEILING_TRIALS, "protect", classes=["scale"])
+    add("nvfp4_safe", "arc", (100, {}), "protect", site="nan", classes=["scale"])
+    add("nvfp4_safe", "gsm8k", (50, {}), "protect", site="nan", classes=["scale"])
+    # no trials: the margin of every generated token, to find the near-ties of the main GSM8K runs
+    for f in FORMATS:
+        add(f, "gsm8k", (0, {}), "margins")
+    protection("bfloat16")
+    if bf16_main:
+        for f in FORMATS:
+            add(f, "mmlu", BF16_TRIALS_2, "main", "bfloat16", persist=True)
+    else:
+        runs.append({"kind": "overhead", "model": m, "study": "protect"})
+    return runs
+
+
 PACKAGES = {
     "zulal": _zulal(),
     "mehmet": _main_runs("qwen7b"),
     "mustafa": _main_runs("llama8b"),
+    "zulal2": _second("qwen3b", bf16_main=False),   # its BF16 runs are in the first round
+    "mehmet2": _second("qwen7b", bf16_main=True),
+    "mustafa2": _second("llama8b", bf16_main=True),
 }
 
 # rough seconds per trial on an L4 (MMLU; measured for 7B, scaled by size for the others)
@@ -104,9 +154,9 @@ def _config(r, results_root):
     from .run import Config
     model_id, gptq_id = MODELS[r["model"]]
     keys = {f.name for f in dataclasses.fields(Config)}
-    kw = {k: v for k, v in r.items() if k in keys}
+    kw = {"study": "main", **{k: v for k, v in r.items() if k in keys}}
     return Config(model_id=model_id, gptq_id=gptq_id if r["fmt"] == "int4_gptq" else None,
-                  results_root=results_root, study="main", **kw)
+                  results_root=results_root, **kw)
 
 
 def _classes(fmt, dtype):
@@ -119,6 +169,8 @@ def planned_trials(r):
     widths = _classes(r["fmt"], r["dtype"])
     classes = r.get("classes") or list(widths)
     bits = r.get("bits") or {}
+    if r.get("site", "any") == "nan":  # the block decides the bit: n trials in all
+        return sum(r["trials_override"].get(c, r["trials_per_bit"]) for c in classes)
     n = 0
     for c in classes:
         k = len(bits[c]) if c in bits else widths[c]
@@ -134,6 +186,12 @@ def label(r):
         s += f" protection={r['protection']}"
     if r.get("fault", "single") != "single":
         s += f" fault={r['fault']}"
+    if r.get("target", "layers") == "head":
+        s += " faults in lm_head"
+    if r.get("study") == "margins":
+        s += " token margins (no trials)"
+    if r.get("site", "any") == "nan":
+        s += " on blocks one flip from NaN"
     if r.get("persist"):
         s += f" +persistent {r['persist'][0]} b{r['persist'][1]}"
     return s
@@ -148,7 +206,9 @@ def estimate_hours(person):
         base = _SEC.get(r["model"], 0.2)
         sec = base * (_GSM8K_FACTOR if r["task"] == "gsm8k" else 1.0)
         h = planned_trials(r) * sec / 3600 + 0.05  # + load and convert
-        if r["task"] == "gsm8k":
+        if r["task"] == "gsm8k" and r.get("study", "main") != "main" and r["fmt"] in FORMATS:
+            h += 0.02  # golden answers of the main round are reused
+        elif r["task"] == "gsm8k":
             h += _GOLDEN_GSM8K_H * base / _SEC["qwen7b"]
         else:
             h += _MC_QUESTIONS * base / 3600
@@ -160,7 +220,7 @@ def estimate_hours(person):
 
 def _dir(r, results_root):
     if r.get("kind") == "overhead":
-        d = os.path.join(results_root, "main", "_overhead")
+        d = os.path.join(results_root, r.get("study", "main"), "_overhead")
         os.makedirs(d, exist_ok=True)
         return d
     return _config(r, results_root).out_dir()
@@ -298,14 +358,11 @@ def export(person, results_root):
     stamp = time.strftime("%Y%m%d_%H%M")
     staging = os.path.join("/tmp", f"scalebit_export_{person}")
     shutil.rmtree(staging, ignore_errors=True)
-    for m in models:
-        name = MODELS[m][0].split("/")[-1]
-        src = os.path.join(results_root, "main", name)
-        if os.path.isdir(src):
-            shutil.copytree(src, os.path.join(staging, "main", name))
-    ov = os.path.join(results_root, "main", "_overhead")
-    if os.path.isdir(ov):
-        shutil.copytree(ov, os.path.join(staging, "main", "_overhead"))
+    for study in sorted({r.get("study", "main") for r in PACKAGES[person]}):
+        for name in [MODELS[m][0].split("/")[-1] for m in models] + ["_overhead"]:
+            src = os.path.join(results_root, study, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, os.path.join(staging, study, name))
     st = status(person, results_root)
     os.makedirs(staging, exist_ok=True)
     st.to_csv(os.path.join(staging, f"STATUS_{person}.csv"), index=False)

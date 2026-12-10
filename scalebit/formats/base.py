@@ -12,6 +12,11 @@ Field indices are row-major over the stored array of each class, e.g. for a per-
 Clamp (an optional read-side guard, used as a baseline for constant-bit protection): every
 recomputed weight is put through nan_to_num(0) and clamped to the fault-free [min, max] of its
 layer. Turn it on with `enable_clamp()` after `prepare()`, while the model is still fault-free.
+
+Ceiling (our read-side guard): each layer keeps two extra numbers, its largest and its median
+fault-free scale. A scale that reads outside [0, largest], or NaN, is taken as faulty and the
+median is used instead. Both numbers come from the model being protected, so nothing is tuned to
+a particular model. Turn it on with `enable_ceiling()`, like the clamp.
 """
 
 import zlib
@@ -39,6 +44,7 @@ class Format:
         self.dtype = dtype
         self.layers = []
         self.clamp = False
+        self.ceiling = False
 
     # -- to implement -------------------------------------------------------------
     def prepare(self, model, targets):
@@ -56,6 +62,10 @@ class Format:
 
     def _recompute(self, layer, region):
         """Dequantize `region` from the stored representation (values in self.dtype, CPU or GPU)."""
+        raise NotImplementedError
+
+    def scale_values(self, layer):
+        """The stored scales of one layer, in the form `_recompute` passes to `_guard_scale`."""
         raise NotImplementedError
 
     # -- shared -------------------------------------------------------------------
@@ -100,6 +110,28 @@ class Format:
             return values
         lo, hi = layer.wrange
         return torch.nan_to_num(values, nan=0.0).clamp(lo, hi)
+
+    # -- ceiling guard --------------------------------------------------------------
+    @torch.no_grad()
+    def enable_ceiling(self):
+        """Record each layer's largest and median fault-free scale. Call on the fault-free
+        model."""
+        for layer in self.layers:
+            s = self.scale_values(layer).flatten()
+            layer.scale_max, layer.scale_median = float(s.max()), float(s.median())
+        self.ceiling = True
+
+    def _guard_scale(self, s, layer):
+        if not self.ceiling:
+            return s
+        bad = ~((s >= 0) & (s <= layer.scale_max))  # also true for NaN
+        return torch.where(bad, torch.full_like(s, layer.scale_median), s)
+
+    @property
+    def seed_name(self):
+        """Name used in the trial seeds. Two formats with the same seed name get the same trials
+        (same layer, field, bit and question), so they can be compared pair by pair."""
+        return self.name
 
     @torch.no_grad()
     def flip(self, L, cls, field, bit, extra=()):

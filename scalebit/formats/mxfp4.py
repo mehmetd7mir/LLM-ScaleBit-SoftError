@@ -74,6 +74,9 @@ class MXFP4(Format):
             return unpack_nibbles(layer.store["codes"]).to(torch.int16)
         return layer.store["scales"].to(torch.int16)
 
+    def scale_values(self, layer):
+        return layer.store["scales"]  # exponent codes: same order as the scales themselves
+
     def bit_role(self, cls, bit):
         return e2m1_role(bit) if cls == "element" else "exponent"
 
@@ -100,4 +103,4 @@ class MXFP4(Format):
         blk = cols.start // BLOCK
         codes = unpack_nibbles(layer.store["codes"][o:o + 1, cols.start // 2:cols.stop // 2])
         sc = layer.store["scales"][o:o + 1, blk:blk + 1]
-        return dequantize(codes, sc, self.dtype)[0]
+        return dequantize(codes, self._guard_scale(sc, layer), self.dtype)[0]

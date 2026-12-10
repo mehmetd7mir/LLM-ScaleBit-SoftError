@@ -469,7 +469,7 @@ def table_overhead(overhead):
     if overhead is None or overhead.empty:
         return None
     mode_tex = {"none": "none", "constant": "constant mask", "constant+tmr": "constant mask + TMR",
-                "clamp": "clamp"}
+                "clamp": "clamp", "ceiling": "ceiling", "ceiling+tmr": "ceiling + TMR"}
     rows = []
     for fmt in ("int4", "mxfp4", "nvfp4"):
         for r in overhead[overhead.format == fmt].itertuples():

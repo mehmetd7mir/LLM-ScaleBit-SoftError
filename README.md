@@ -59,6 +59,10 @@ trials use the same seeds as the main run, so they hit the same layer, field and
 | `protection="constant"` | the decoder forces bits that are constant in the tensor back to their value |
 | `protection="constant+tmr"` | as above, and the NVFP4 tensor scale is kept in three copies (majority vote) |
 | `protection="clamp"` | every recomputed weight is clamped to the fault-free range of its layer, NaN -> 0 |
+| `protection="ceiling"` | a scale above the largest fault-free scale of its layer (or negative, or NaN) is replaced by the layer's median scale |
+| `fmt="nvfp4_safe"` | NVFP4 converted so that no block scale is one bit flip away from NaN |
+| `site="nan"` | NVFP4 block scales: hit only blocks one flip from NaN, with that flip |
+| `target="head"` | faults in `lm_head` instead of the transformer layers (`fmt="fp"` only) |
 | `bits={"scale": [14]}` | run only these bit positions of a class |
 
 For single-bit faults, constant-bit protection is exact, so the analysis also computes it from
@@ -82,6 +86,10 @@ in `LLM-ScaleBit-Results/_incoming/` and runs `notebooks/analyze.ipynb`.
 
 Trials per bit position: MMLU 300 (element 1000, tensor scale 30); ARC 200 (element 500,
 tensor scale 20); GSM8K 100 (element 300, tensor scale 10). Persistent faults: 20 on the critical bit of each format, MMLU.
+
+Second round (`notebooks/run_round2.ipynb`, packages `zulal2`, `mehmet2`, `mustafa2`): the two
+protections above, faults in `lm_head`, the margin of every generated GSM8K token, and BF16 compute
+for the 7B and 8B models. About 3, 6 and 6 L4 hours [estimate].
 
 The stored arrays live on the CPU and the dequantized weights live on the GPU. A flip
 recomputes only the weights that depend on the flipped bit: one element, one block or group,

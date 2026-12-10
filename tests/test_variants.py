@@ -168,4 +168,5 @@ def test_overhead_benchmark_masks_are_lossless():
     from scalebit.overhead import benchmark
     for dtype in (torch.float16, torch.float32):
         rows = benchmark(device="cpu", out_f=64, in_f=256, reps=1, dtype=dtype)
-        assert {r["mode"] for r in rows} == {"none", "constant", "constant+tmr", "clamp"}
+        assert {r["mode"] for r in rows} == {"none", "constant", "constant+tmr", "clamp",
+                                              "ceiling", "ceiling+tmr"}

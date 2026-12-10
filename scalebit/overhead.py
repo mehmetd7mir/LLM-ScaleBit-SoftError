@@ -4,6 +4,8 @@
     constant    the constant bits of every scale are forced to their known value before use:
                 one AND and one OR per scale (masks are per tensor)
     tmr         NVFP4 only: the tensor scale is read from three copies by bitwise majority
+    ceiling     every scale is compared with the largest fault-free scale of the tensor and replaced
+                by the median scale when it is out of range or NaN (with tmr for NVFP4)
     clamp       every dequantized weight goes through nan_to_num and a clamp to the layer range
 
 Our dequantization is plain PyTorch, not a fused FP4/INT4 kernel, so the numbers are relative
@@ -42,6 +44,10 @@ def _masks(words, width):
     return and_m, or_m
 
 
+def _ceil(s, hi, med):
+    return torch.where((s >= 0) & (s <= hi), s, med)
+
+
 def _clamp(v, lo, hi):
     return torch.nan_to_num(v, nan=0.0).clamp_(lo, hi)
 
@@ -70,11 +76,15 @@ def benchmark(device=None, out_f=4096, in_f=4096, reps=50, dtype=torch.float16, 
     a, o = _masks(scales.to(torch.int16), 8)
     f_none = lambda: mxfp4.dequantize(codes, scales, dtype)
     f_const = lambda: mxfp4.dequantize(codes, (scales & a) | o, dtype)
+    top, med = scales.max(), scales.median()
+    f_ceil = lambda: mxfp4.dequantize(codes, _ceil(scales, top, med), dtype)
+    same(f_none, f_ceil)
     f_clamp = lambda: _clamp(mxfp4.dequantize(codes, scales, dtype), lo, hi)
     same(f_none, f_const)
     base = _time(f_none, reps, device)
     add("mxfp4", "none", base, base)
     add("mxfp4", "constant", _time(f_const, reps, device), base)
+    add("mxfp4", "ceiling", _time(f_ceil, reps, device), base)
     add("mxfp4", "clamp", _time(f_clamp, reps, device), base)
 
     # NVFP4
@@ -88,11 +98,17 @@ def benchmark(device=None, out_f=4096, in_f=4096, reps=50, dtype=torch.float16, 
 
     f_none = lambda: nvfp4.dequantize(codes, sc, s_dec, dtype)
     f_const = lambda: nvfp4.dequantize(codes, (sc & a) | o, tmr(), dtype)
+    # fault-free codes are positive, so comparing raw E4M3 codes is comparing the scales
+    # (0x7F = NaN and every negative code are larger than the largest fault-free code)
+    top_n, med_n = sc.max(), sc.median()
+    f_ceil = lambda: nvfp4.dequantize(codes, _ceil(sc, top_n, med_n), tmr(), dtype)
+    same(f_none, f_ceil)
     f_clamp = lambda: _clamp(nvfp4.dequantize(codes, sc, s_dec, dtype), lo, hi)
     same(f_none, f_const)
     base = _time(f_none, reps, device)
     add("nvfp4", "none", base, base)
     add("nvfp4", "constant+tmr", _time(f_const, reps, device), base)
+    add("nvfp4", "ceiling+tmr", _time(f_ceil, reps, device), base)
     add("nvfp4", "clamp", _time(f_clamp, reps, device), base)
 
     # INT4 (group 128, FP16 scale)
@@ -104,10 +120,14 @@ def benchmark(device=None, out_f=4096, in_f=4096, reps=50, dtype=torch.float16, 
     f_none = lambda: int4.dequantize(qw, scl, qz, g_idx, 1, dtype)
     f_const = lambda: int4.dequantize(qw, ((s16 & a16) | o16).view(torch.float16), qz, g_idx,
                                       1, dtype)
+    top_i, med_i = scl.max(), scl.median()
+    f_ceil = lambda: int4.dequantize(qw, _ceil(scl, top_i, med_i), qz, g_idx, 1, dtype)
+    same(f_none, f_ceil)
     f_clamp = lambda: _clamp(int4.dequantize(qw, scl, qz, g_idx, 1, dtype), lo, hi)
     same(f_none, f_const)
     base = _time(f_none, reps, device)
     add("int4", "none", base, base)
     add("int4", "constant", _time(f_const, reps, device), base)
+    add("int4", "ceiling", _time(f_ceil, reps, device), base)
     add("int4", "clamp", _time(f_clamp, reps, device), base)
     return rows

@@ -150,6 +150,9 @@ class INT4(Format):
             return s["scales"].view(torch.int16).to(torch.int32) & 0xFFFF
         return unpack_qzeros(s["qzeros"])
 
+    def scale_values(self, layer):
+        return layer.store["scales"].float()
+
     def bit_role(self, cls, bit):
         if cls == "scale":
             return float_role(bit, 10, 16)
@@ -189,7 +192,8 @@ class INT4(Format):
         q = (s["qweight"][idx // 8, o] >> (4 * (idx % 8)).to(torch.int32)) & 0xF
         g = s["g_idx"][idx]
         z = ((s["qzeros"][g, o // 8] >> (4 * (o % 8))) & 0xF) + self.zero_offset
-        return (s["scales"][g, o].float() * (q - z).float()).to(self.dtype)
+        sc = self._guard_scale(s["scales"][g, o].float(), layer)
+        return (sc * (q - z).float()).to(self.dtype)
 
 
 class _CheckpointReader:

@@ -172,9 +172,9 @@ def test_all_package_configs_build(tmp_path):
             if r.get("kind") == "overhead":
                 continue
             cfg = packages._config(r, str(tmp_path))
-            assert packages.planned_trials(r) > 0
-            assert cfg.out_dir().startswith(str(tmp_path / "main"))
-        assert 3 < packages.estimate_hours(person) < 12
+            assert packages.planned_trials(r) > 0 or r["study"] == "margins"
+            assert cfg.out_dir().startswith(str(tmp_path / r.get("study", "main")))
+        assert 2 < packages.estimate_hours(person) < 12
 
 
 def test_golden_from_another_question_set_is_refused(tmp_path, patched):

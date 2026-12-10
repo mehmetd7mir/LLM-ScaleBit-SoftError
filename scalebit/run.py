@@ -16,6 +16,13 @@ Variants (all optional; the default is the main measurement):
                              scale is also kept in three copies and read by majority vote.
     protection="clamp"       every recomputed weight is clamped to the fault-free range of its
                              layer, NaN -> 0 (range-check baseline).
+    protection="ceiling"     a scale that reads above the largest fault-free scale of its layer (or
+                             negative, or NaN) is replaced by the layer's median scale; classes
+                             with one value per layer (NVFP4 tensor scale) are kept in three
+                             copies.
+    site="nan"               NVFP4 only: instead of random fields, hit block scales whose plain
+                             NVFP4 code is one flip from NaN, with exactly that flip. nvfp4_safe
+                             gets the same blocks and bits, so the two are paired.
 Trials of a variant use the same seeds as the main run, so the two are paired trial by trial.
 """
 
@@ -63,7 +70,9 @@ class Config:
     restore_check_every: int = 50
     bits: dict = None              # class -> bit positions to run (None = all positions)
     fault: str = "single"          # single | double
-    protection: str = "none"       # none | constant | constant+tmr | clamp
+    protection: str = "none"       # none | constant | constant+tmr | clamp | ceiling
+    site: str = "any"              # any | nan
+    target: str = "layers"         # layers | head (lm_head, which every format leaves in FP16/BF16)
 
     def variant(self):
         parts = []
@@ -71,11 +80,18 @@ class Config:
             parts.append(self.protection.replace("+", "_"))
         if self.fault == "double":
             parts.append("2bit")
+        if self.site == "nan":
+            parts.append("nan")
+        if self.target == "head":
+            parts.append("head")
         return "_".join(parts)
 
     def out_dir(self):
         assert self.fault in ("single", "double"), self.fault
-        assert self.protection in ("none", "constant", "constant+tmr", "clamp"), self.protection
+        assert self.protection in ("none", "constant", "constant+tmr", "clamp", "ceiling"), \
+            self.protection
+        assert self.site == "any" or (self.fmt.startswith("nvfp4") and self.classes == ["scale"])
+        assert self.target == "layers" or self.fmt == "fp"
         name = f"{self.fmt}_{DTYPE_TAG[self.dtype]}"
         if self.variant():
             name += "_" + self.variant()
@@ -108,7 +124,10 @@ def load_model(model_id, dtype):
     return model, tok
 
 
-def target_layers(model):
+def target_layers(model, target="layers"):
+    if target == "head":
+        # Qwen2.5-3B ties it to the input embedding: a fault there hits both, as in memory
+        return [("lm_head", model.get_output_embeddings())]
     out = [(n, m) for n, m in model.named_modules()
            if isinstance(m, torch.nn.Linear) and n.split(".")[-1] in TARGET_MODULES]
     if not out:
@@ -137,7 +156,9 @@ class Experiment:
         t0 = time.time()
         self.model, self.tok = load_model(cfg.model_id, self.dtype)
         self.fmt = make_format(cfg.fmt, self.dtype, cfg.gptq_id)
-        self.prep_info = self.fmt.prepare(self.model, target_layers(self.model))
+        if cfg.site == "nan":
+            self.fmt.track_nan_spots = True
+        self.prep_info = self.fmt.prepare(self.model, target_layers(self.model, cfg.target))
         eos = self.model.generation_config.eos_token_id
         eos = eos if isinstance(eos, (list, tuple)) else ([eos] if eos is not None else [])
         self.task = make_task(cfg.task, self.tok, self.device, cfg.n_questions,
@@ -146,6 +167,8 @@ class Experiment:
         self.save_constant_bits()
         if cfg.protection == "clamp":
             self.fmt.enable_clamp()
+        if cfg.protection == "ceiling":
+            self.fmt.enable_ceiling()
         self.write_run_info(setup_seconds=round(time.time() - t0, 1))
         print(f"{self.fmt.name}: {len(self.fmt.layers)} layers, {self.prep_info}")
         print(f"results: {self.dir}")
@@ -220,9 +243,21 @@ class Experiment:
                     f"{path} belongs to another question set (results of an older code version "
                     "in this folder). Rename the results folder on Drive and run again.")
         todo = [it for it in self.task.items if it["qid"] not in done]
+        prev = self._main_golden() if todo and self.cfg.task == "gsm8k" else {}
         with open(path, "a") as f:
             for it in _progress(todo, "golden"):
-                g = self.task.golden(self.model, it)
+                g = prev.get(it["qid"])
+                if self.cfg.task == "gsm8k":
+                    ok = False
+                    if g and g["finite"]:
+                        ok, m = self.task.margins(self.model, it, g["tokens"])
+                    if not (ok or (g and not (g["finite"] and g.get("stable", True)))):
+                        g = self.task.golden(self.model, it)  # none yet, or it no longer matches
+                        m = self.task.margins(self.model, it, g["tokens"])[1] if g["finite"] \
+                            else []
+                    g = {**g, "margins": m if g["finite"] else []}
+                else:
+                    g = self.task.golden(self.model, it)
                 f.write(json.dumps(g) + "\n")
                 f.flush()
                 done[g["qid"]] = g
@@ -239,6 +274,18 @@ class Experiment:
             print("WARNING: NaN/Inf without any fault. This dtype does not suit this model; "
                   "do not run trials.")
         return self.gold
+
+    def _main_golden(self):
+        """Golden GSM8K answers of the main run of this model, format and dtype, if it is on this
+        Drive: generating them again takes ~15 min. Each one is checked before it is used."""
+        c = self.cfg
+        path = os.path.join(c.results_root, "main", c.model_id.split("/")[-1], c.task,
+                            f"{c.fmt}_{DTYPE_TAG[c.dtype]}", "golden.jsonl")
+        if os.path.abspath(path) == os.path.abspath(os.path.join(self.dir, "golden.jsonl")) \
+                or not os.path.exists(path):
+            return {}
+        with open(path) as f:
+            return {g["qid"]: g for g in map(json.loads, f)}
 
     def usable_qids(self):
         return [it["qid"] for it in self.task.items
@@ -263,23 +310,31 @@ class Experiment:
         """A high-impact bit must change the logits; after restore everything is bit-exact.
         The field is the first one where the flip makes the affected weights larger, so the
         test does not depend on whether that bit happened to be 0 or 1."""
-        clamp, self.fmt.clamp = self.fmt.clamp, False  # the check is about flip/restore itself
+        # the check is about flip/restore itself
+        clamp, self.fmt.clamp = self.fmt.clamp, False
+        ceiling, self.fmt.ceiling = self.fmt.ceiling, False
         try:
             return self._check_sanity(layer, qid)
         finally:
-            self.fmt.clamp = clamp
+            self.fmt.clamp, self.fmt.ceiling = clamp, ceiling
 
     def _check_sanity(self, layer, qid):
         cls, bit = self.fmt.sanity
         lay = self.fmt.layers[layer]
         w = lay.module.weight.data
         field = None
-        base = float(w.double().abs().sum())
+        base = float(w.double().abs().sum()) if self.cfg.target != "head" else None
         for f in range(min(self.fmt.field_counts(cls)[layer], 4096)):
             h = self.fmt.flip(layer, cls, f, bit)
-            new = float(w.double().abs().sum())
-            self.fmt.restore(h)
-            if not np.isfinite(new) or new > base * 1.001:
+            if self.cfg.target == "head":  # one of ~500M weights: its own value tells
+                a, b = abs(float(h["old_value"])), abs(float(h["new_value"]))
+                self.fmt.restore(h)
+                grows = a > 1e-3 and b > 100 * a
+            else:
+                new = float(w.double().abs().sum())
+                self.fmt.restore(h)
+                grows = not np.isfinite(new) or new > base * 1.001
+            if grows:
                 field = f
                 break
         assert field is not None, "no field found for the sanity flip"
@@ -309,11 +364,13 @@ class Experiment:
         """All trials of one class, ordered round-robin over bit positions so that a partial run
         still covers every position evenly. Each trial has its own seed, so raising the count
         later keeps the earlier trials unchanged."""
+        if self.cfg.site == "nan":
+            return self._plan_nan(cls)
         counts = np.array(self.fmt.field_counts(cls), dtype=np.float64)
         p = counts / counts.sum()
         qids = self.usable_qids()
         width = self.fmt.classes[cls]
-        base = [self.cfg.seed, zlib.crc32(self.fmt.name.encode()), zlib.crc32(cls.encode()),
+        base = [self.cfg.seed, zlib.crc32(self.fmt.seed_name.encode()), zlib.crc32(cls.encode()),
                 zlib.crc32(self.cfg.task.encode())]
         out = []
         for t in range(self.cfg.n_for(cls)):
@@ -323,6 +380,23 @@ class Experiment:
                 out.append({"bit": b, "t": t, "layer": L,
                             "field": int(rng.integers(0, int(counts[L]))),
                             "qid": qids[int(rng.integers(0, len(qids)))]})
+        return out
+
+    def _plan_nan(self, cls):
+        """n_for(cls) trials, each on a random block that one given flip turns into NaN in plain
+        NVFP4."""
+        spots = [l.nan_spots for l in self.fmt.layers]
+        counts = np.array([len(at) for at, _ in spots], dtype=np.float64)
+        qids = self.usable_qids()
+        base = [self.cfg.seed, zlib.crc32(b"nan"), zlib.crc32(self.cfg.task.encode())]
+        out = []
+        for t in range(self.cfg.n_for(cls)):
+            rng = np.random.default_rng(base + [t])
+            L = int(rng.choice(len(counts), p=counts / counts.sum()))
+            k = int(rng.integers(0, int(counts[L])))
+            out.append({"bit": int(spots[L][1][k]), "t": t, "layer": L,
+                        "field": int(spots[L][0][k]),
+                        "qid": qids[int(rng.integers(0, len(qids)))]})
         return out
 
     FIELDS = ["bit_class", "bit", "bit2", "word_bit", "bit_role", "t", "layer", "layer_name",
@@ -346,6 +420,8 @@ class Experiment:
             const = self.const.get(cls, [])
             fixed = const[L] if L < len(const) else {}
             return [b for b in bits if b not in fixed]
+        if prot == "ceiling" and cls in self.fmt.model_wide_classes():
+            return []
         return bits
 
     def run_class(self, cls):
@@ -407,8 +483,7 @@ class Experiment:
         """True when every planned trial of every class is in its CSV."""
         for cls in self.classes:
             done = _done_keys(os.path.join(self.dir, f"trials_{cls}.csv"))
-            want = {(b, t) for t in range(self.cfg.n_for(cls))
-                    for b in self.cfg.positions(cls, self.fmt.classes[cls])}
+            want = {(d["bit"], d["t"]) for d in self.plan(cls)}
             if not want <= done:
                 return False
         return True
