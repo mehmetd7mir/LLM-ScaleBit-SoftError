@@ -124,7 +124,10 @@ class Format:
     def _guard_scale(self, s, layer):
         if not self.ceiling:
             return s
-        bad = ~((s >= 0) & (s <= layer.scale_max))  # also true for NaN
+        # A scale is never negative, so a negative one lost only its sign bit: |s| is the exact
+        # stored value (v3.1.1; v3.1.0 sent it to the median, which broke 2 BF16 INT4 trials).
+        s = torch.where(s < 0, -s, s)
+        bad = ~(s <= layer.scale_max)  # also true for NaN
         return torch.where(bad, torch.full_like(s, layer.scale_median), s)
 
     @property

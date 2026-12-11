@@ -69,6 +69,21 @@ def test_ceiling_fixes_a_flip_to_nan():
     f.restore(h)
 
 
+@pytest.mark.parametrize("name,bit", [("int4_rtn", 15), ("nvfp4", 7)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_ceiling_undoes_a_scale_sign_flip(name, bit, dtype):
+    """A flipped sign bit of a scale is undone exactly: the weights are the fault-free ones."""
+    lin = linear(dtype=dtype)
+    f = make_format(name, dtype)
+    f.prepare(None, [("m.q_proj", lin)])
+    f.enable_ceiling()
+    before = lin.weight.data.clone()
+    for field in range(0, f.field_counts("scale")[0], 7):
+        h = f.flip(0, "scale", field, bit)
+        assert same_bits(lin.weight.data, before), field
+        f.restore(h)
+
+
 @pytest.mark.parametrize("scale", [1e-4, 0.02, 3.0])
 def test_safe_codes_never_one_flip_from_nan(scale):
     w = linear(out_f=256, in_f=512, dtype=torch.float32, scale=scale).weight.data

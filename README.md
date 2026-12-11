@@ -59,7 +59,7 @@ trials use the same seeds as the main run, so they hit the same layer, field and
 | `protection="constant"` | the decoder forces bits that are constant in the tensor back to their value |
 | `protection="constant+tmr"` | as above, and the NVFP4 tensor scale is kept in three copies (majority vote) |
 | `protection="clamp"` | every recomputed weight is clamped to the fault-free range of its layer, NaN -> 0 |
-| `protection="ceiling"` | a scale above the largest fault-free scale of its layer (or negative, or NaN) is replaced by the layer's median scale |
+| `protection="ceiling"` | a negative scale (only its sign bit flipped) becomes `abs(s)`; a scale above the largest fault-free scale of its layer, or NaN, is replaced by the layer's median scale (v3.1.1; v3.1.0 also sent negative scales to the median) |
 | `fmt="nvfp4_safe"` | NVFP4 converted so that no block scale is one bit flip away from NaN |
 | `site="nan"` | NVFP4 block scales: hit only blocks one flip from NaN, with that flip |
 | `target="head"` | faults in `lm_head` instead of the transformer layers (`fmt="fp"` only) |
